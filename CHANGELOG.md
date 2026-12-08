@@ -3,7 +3,56 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
-## Unreleased
+## 1.0.4 (2026-12-08)
+
+A performance release. No breaking public API change: `JsEngine.Invoke` and `JsExecution.Invoke` gain additive
+`params ReadOnlySpan<JsValue>` overloads on .NET 10 and later, and the array overloads remain.
+
+### Performance
+
+- The project builds with C# 14. Compiler-internal argument lists use `params ReadOnlySpan<T>`, so emitting class
+  decorators and hoisting loop constants no longer allocates an argument array per call (about 0.85% less allocation
+  when compiling generated sources; wall time is unchanged within run-to-run noise).
+- On `net10.0` and later, `JsEngine.Invoke(JsExport, ...)` and `JsExecution.Invoke(...)` have `params ReadOnlySpan<JsValue>`
+  overloads selected by `OverloadResolutionPriority`. Inline host calls no longer allocate the argument array; the
+  existing array overloads remain for binary compatibility.
+- `Reflect.apply`, `Reflect.construct`, the list path of `Function.prototype.apply`, and callback replacement in the
+  general `RegExp` path pass their already-materialized argument snapshot directly to the VM instead of copying it to
+  another array. A 50,000-call `Reflect.apply` probe dropped from 8.80 MB to 5.20 MB allocated (about 176 to 104 bytes
+  per call).
+- `JsObject` carries a one-byte element kind, so the interpreter's element read/write, array-length, `push`,
+  destructuring and spread fast paths use a field compare instead of repeated `is JsArray`/`is JsTypedArray` type
+  tests. Controlled run-loop A/B: `matmul` 5.34/5.28 → 5.10/4.98 ms, `fannkuch` 24.54/24.53 → 24.30/24.06 ms. Full
+  cross-run aggregates moved in both directions between runs on the same machine and are not used as evidence.
+- The queue/page-mode state of a `JsArray` moved into the object's rare-state bag (`ObjectExtras`), making every dense
+  array 8 bytes smaller. `apps/sudoku` allocation dropped from 41.99 MB to 40.65 MB per call (−3.2%); workloads with
+  few queue-mode arrays are unchanged.
+- Compound member assignments (`obj[key] op= value`) fuse the nullish-base check and `ToPropertyKey` into one
+  `ToPropertyKeyChk` instruction instead of a branch, a throw and a separate conversion. A focused typed-array
+  `a[i] += i` loop improved from 133.9 to 128.6 µs/run (−3.9%).
+- Literal stores to computed elements (`a[j] = false`, `a[i] = 0`, …) use one `SetElemK` instruction that carries the
+  constant and the assignment result register, instead of loading the literal into a register and then emitting
+  `SetElem`. `compute/sieve` executed 348M `LoadFalse` instructions in an 8 s loop; the control run read 11.4–12.8 ms
+  before and 11.4–12.0 ms after (noisy workstation), with one dispatch removed per inner-loop store.
+- Loop-constant hoisting now includes literal computed array indices. In `while ((k = perm[0]) !== 0)`, `perm[0]`
+  reuses the register loaded before the loop instead of emitting `LoadInt 0` on every test.
+- A member base that already lives in a stable local register is used directly instead of being copied to a
+  temporary: assignment targets require a `const` base, while reads also accept a non-`const` base when the key
+  expression cannot write it. Captured/eval/with bindings and TDZ-checked reads fall back. Disassembly of
+  `fannkuch` shows the `Mov` before array element accesses disappearing; three run-loop readings after the change
+  were 23.2 ms versus 27.6–31.4 ms for the immediately preceding build in the same session (workstation noise applies,
+  but the bytecode reduction is deterministic).
+
+### Added
+
+- The benchmark harness has a `--deep` suite (`bench/Jaunt.Benchmarks/Deep`): per-invocation tail latency,
+  allocation/GC/retained heap, shared-script and plugin concurrency scaling, compile scaling, the host boundary matrix,
+  limit/cancellation costs, and a short soak screen. It writes `artifacts/deep/results.json` plus a generated report,
+  can gate central metrics against a baseline (`--baseline`, `--gate-percent`), and renders an HTML dashboard
+  (`bench/deep/render_charts.py`).
+- The cross-engine harness renders a self-contained comparison dashboard (`bench/cross/render_compare.py`), and the
+  MoeJS runner builds and reports process CPU time on Windows as well as Unix. See
+  [docs/benchmarks.md](docs/benchmarks.md#moejs-v011-comparison-2026-12-04) for the MoeJS v0.1.1 comparison.
 
 ## 1.0.3 (2026-11-11)
 

@@ -24,7 +24,7 @@ internal enum Op : int
     LdEnv, LdEnvChk, StEnv, StEnvChk,
     PushEnv, PopEnv, CopyEnv,
     GetGlobal, GetGlobalTypeof, SetGlobal, InitGlobalLex,
-    GetProp, SetProp, GetElem, SetElem,
+    GetProp, SetProp, GetElem, SetElem, SetElemK,
     DelProp, DelElem,
     GetSuper, SetSuper, LoadSuperBase,
     DefineProp, DefinePropK, DefineAccessor, DefineMethod, SetProto,
@@ -32,7 +32,7 @@ internal enum Op : int
     NewObject, NewArray, ArrayPush, ArrayPushHole, ArraySpread,
     Add, Sub, Mul, Div, Mod, Exp, BitAnd, BitOr, BitXor, Shl, Shr, UShr,
     Eq, Ne, StrictEq, StrictNe, Lt, Le, Gt, Ge, InstanceOf, In,
-    Neg, Plus, Not, BitNot, Typeof, ToNumeric, Inc, Dec, ToPropertyKey, ToStringOp,
+    Neg, Plus, Not, BitNot, Typeof, ToNumeric, Inc, Dec, ToPropertyKey, ToPropertyKeyChk, ToStringOp,
     AddConst, LtJmpFalse, LeJmpFalse, GtJmpFalse, GeJmpFalse, StrictEqJmpFalse, StrictNeJmpFalse,
     /// <summary>Add and Sub whose right operand is a literal int32 in the instruction: dst, a, imm.</summary>
     AddI, SubI,
@@ -137,6 +137,7 @@ internal static class OpInfo
         S(Op.PushEnv, I); S(Op.PopEnv); S(Op.CopyEnv);
         S(Op.GetGlobal, R, K, C); S(Op.GetGlobalTypeof, R, K, C); S(Op.SetGlobal, K, R, C); S(Op.InitGlobalLex, K, R);
         S(Op.GetProp, R, R, K, C); S(Op.SetProp, R, K, R, C); S(Op.GetElem, R, R, R, C); S(Op.SetElem, R, R, R, C);
+        S(Op.SetElemK, O, R, R, K, C);
         S(Op.DelProp, R, R, K); S(Op.DelElem, R, R, R);
         S(Op.GetSuper, R, R, R, R); S(Op.SetSuper, R, R, R, R); S(Op.LoadSuperBase, R);
         S(Op.DefineProp, R, R, R); S(Op.DefinePropK, R, K, R, C); S(Op.DefineFieldK, R, K, R, C); S(Op.DefineAccessor, R, R, R, I); S(Op.DefineMethod, R, R, R); S(Op.SetProto, R, R);
@@ -147,6 +148,7 @@ internal static class OpInfo
             S(op, R, R, R);
         foreach (var op in new[] { Op.Neg, Op.Plus, Op.Not, Op.BitNot, Op.Typeof, Op.ToNumeric, Op.Inc, Op.Dec, Op.ToPropertyKey, Op.ToStringOp })
             S(op, R, R);
+        S(Op.ToPropertyKeyChk, R, R, R);
         S(Op.AddConst, R, R, K);
         foreach (var op in new[] { Op.LtJmpFalse, Op.LeJmpFalse, Op.GtJmpFalse, Op.GeJmpFalse, Op.StrictEqJmpFalse, Op.StrictNeJmpFalse }) S(op, R, R, J);
         S(Op.AddI, R, R, I); S(Op.SubI, R, R, I);

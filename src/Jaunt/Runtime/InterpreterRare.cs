@@ -155,10 +155,14 @@ internal sealed partial class Vm
             {
                 var arr = ((JsArray)regs[bp + code[pc + 1]].Ref!);
                 var src = regs[bp + code[pc + 2]];
-                if (src.IsObject && src.Ref is JsArray sa && realm.IsArrayIterationPristine(sa) && arr.TryAppendDense(sa, (uint)code[pc + 3]))
+                if (src.IsObject && Unsafe.As<JsObject>(src.Ref!).ElementKind == JsObject.ElementKindArray)
                 {
-                    Tick((int)Math.Min(sa.Length, int.MaxValue));
-                    return pc + 4;
+                    var sa = Unsafe.As<JsArray>(src.Ref!);
+                    if (realm.IsArrayIterationPristine(sa) && arr.TryAppendDense(sa, (uint)code[pc + 3]))
+                    {
+                        Tick((int)Math.Min(sa.Length, int.MaxValue));
+                        return pc + 4;
+                    }
                 }
                 var rec = IteratorRecord.Get(realm, src);
                 while (rec.Step(out var v)) { arr.Push(v); Tick(); }

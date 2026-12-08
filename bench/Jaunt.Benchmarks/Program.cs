@@ -52,10 +52,33 @@ if (args.Length > 1 && args[0] == "--run-loop")
     using var eng = new Jaunt.JsEngine();
     eng.Evaluate(Jaunt.JsCompiler.CompileScript(wsrc));
     var fmain = eng.GetFunction(args.Length > 2 ? args[2] : "main");
+    double seconds = args.Length > 3 ? double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture) : 8;
+    long allocStart = GC.GetAllocatedBytesForCurrentThread();
     var sw = System.Diagnostics.Stopwatch.StartNew();
     int n = 0;
-    while (sw.Elapsed.TotalSeconds < 8) { eng.Invoke(fmain, Jaunt.JsValue.From(n)); n++; }
-    Console.WriteLine($"{sw.Elapsed.TotalMicroseconds / n:F1} µs/run  runs={n} gc0={GC.CollectionCount(0)} gc1={GC.CollectionCount(1)} gc2={GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms");
+    while (sw.Elapsed.TotalSeconds < seconds) { eng.Invoke(fmain, Jaunt.JsValue.From(n)); n++; }
+    long alloc = GC.GetAllocatedBytesForCurrentThread() - allocStart;
+    Console.WriteLine($"{sw.Elapsed.TotalMicroseconds / n:F1} µs/run  runs={n}  alloc={alloc / (double)n:F0} B/run  gc0={GC.CollectionCount(0)} gc1={GC.CollectionCount(1)} gc2={GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms");
+    return;
+}
+if (args.Length > 1 && args[0] == "--alloc-run")
+{
+    // allocation-type profiling for a heat loop: --alloc-run file.js [fn] [seconds]
+    var wsrc = File.ReadAllText(args[1]);
+    using var eng = new Jaunt.JsEngine();
+    eng.Evaluate(Jaunt.JsCompiler.CompileScript(wsrc));
+    var fmain = eng.GetFunction(args.Length > 2 ? args[2] : "main");
+    double seconds = args.Length > 3 ? double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture) : 5;
+    var warm = System.Diagnostics.Stopwatch.StartNew();
+    while (warm.Elapsed.TotalSeconds < 1) eng.Invoke(fmain, Jaunt.JsValue.From(1));
+    using var sampler = new Jaunt.Benchmarks.AllocSampler();
+    sampler.On = true;
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    int n = 0;
+    while (sw.Elapsed.TotalSeconds < seconds) { eng.Invoke(fmain, Jaunt.JsValue.From(n)); n++; }
+    sampler.On = false;
+    sampler.Print(30);
+    Console.WriteLine($"runs={n}  {sw.Elapsed.TotalMicroseconds / n:F1} µs/run  gc2={GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms");
     return;
 }
 if (args.Length > 0 && args[0] == "--compile-loop")
@@ -105,6 +128,11 @@ if (args.Length > 0 && args[0] == "--engines-memory")
 if (args.Length > 0 && args[0] == "--quick")
 {
     QuickBench.Run(args.Skip(1).ToArray());
+    return;
+}
+if (args.Length > 0 && args[0] == "--deep")
+{
+    Environment.ExitCode = Jaunt.Benchmarks.Deep.DeepBench.Run(args.Skip(1).ToArray());
     return;
 }
 BenchmarkSwitcher.FromAssembly(typeof(Workloads).Assembly).Run(args, DefaultConfig.Instance.WithOptions(ConfigOptions.DisableOptimizationsValidator));

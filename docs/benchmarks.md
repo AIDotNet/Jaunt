@@ -23,7 +23,29 @@ dotnet run -c Release --project bench/Jaunt.Benchmarks -- --realm     # engine-c
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --compile   # compile phases (JAUNT_ALLOC=1 samples allocation types)
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --micro file.js fnA fnB   # per-function Jaunt vs Jint
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --run-loop arrays    # 8 s loop for dotnet-trace
+dotnet run -c Release --project bench/Jaunt.Benchmarks -- --deep all          # latency/memory/concurrency/compile/host/limits/soak
+dotnet run -c Release --project bench/Jaunt.Benchmarks -- --deep all --baseline artifacts/deep/results.json --gate-percent 10
 ```
+
+## Deep performance suite
+
+`--deep` complements the cross-engine, cold-start and BenchmarkDotNet numbers with Jaunt-only depth: per-invocation tail
+latency (`latency`), allocation/GC/retained heap (`memory`), shared-script and FreshRealm plugin throughput scaling
+(`concurrency`), generated-source compile scaling (`compile`), the host boundary matrix (`host`), timeout/cancellation
+and checkpoint costs (`limits`), and a short soak/leak screen (`soak`). It reuses the 59-workload `bench/cross` corpus
+and Node-derived `expected.json`; selecting `latency,memory` runs the corpus once for both views.
+
+It writes `artifacts/deep/results.json` (schema `jaunt-deep/1`, with a flat metric map) and a generated
+`artifacts/deep/report.md`. Results are local measurements, not performance commitments. Only central, low-noise metrics
+are gated against a baseline (latency p50 and allocation/call, maximum concurrency ops/s, compile medians up to 256 KB,
+stable host/plugin costs); tail percentiles, GC pauses, retained memory, limits and soak trends are report-only.
+Environment/protocol mismatches make entries incomparable unless `--strict-baseline` is used.
+
+Full option reference, methodology and the baseline workflow are in [`bench/deep/README.md`](../bench/deep/README.md).
+The same results can be rendered as a self-contained HTML dashboard (light/dark, hover/focus tooltips and a table view
+per chart) with `python bench/deep/render_charts.py artifacts/deep/results.json --out artifacts/deep-charts/dashboard.html`.
+Startup stays in "Cold start and shared costs" below; NativeAOT vs CoreCLR hot paths stay in
+"NativeAOT vs CoreCLR JIT" and `bench/cross/aot-vs-jit.sh`.
 
 ## Warm invocation (`WarmInvocation`)
 
@@ -766,3 +788,147 @@ Five workloads read 1.3–5.5% slower at three rounds and between −1.1% and +1
 
 Verified: unit tests 652/652 plain and poisoned, test262 100,167/100,169, NativeAOT `verify`, and 35 call-semantics cases (`this`,
 `new.target`, derived constructors, bound functions, tail calls, proxies, push/pop on unusual arrays) that match main exactly.
+
+## Thirteenth pass: C# 14 span arguments (2026-12-04)
+
+The language version moved from 12 to 14 (the .NET 10 SDK's default) and the argument lists that were still arrays in
+hot paths became `params ReadOnlySpan<T>` / span snapshots. C# 15 was evaluated first under the .NET 11 GA SDK and
+not adopted: none of its features (collection expression arguments, union types, closed hierarchies, labeled jumps,
+extension indexers) produced a stable speedup. A closed-hierarchy virtual-dispatch micro-benchmark was 5.28 ms open
+vs 5.73 ms closed (9 alternating rounds, median); union types box value-type cases; and the engine's collection
+expressions already allocate exact sizes.
+
+| Change | Measurement |
+| --- | --- |
+| Compiler-internal `params ReadOnlySpan<int>/<Node?>` for decorator emission and loop-constant hoisting | 16 KB generated source: 1,192,072 → 1,181,896 B allocated per compile (−0.85%); wall time within run-to-run noise (6.00 ms baseline vs 5.91–6.11 ms after) |
+| Span overloads for `JsEngine.Invoke(JsExport, ...)` / `JsExecution.Invoke(...)` on net10+ (`OverloadResolutionPriority`) | inline host calls no longer allocate the argument array; the array overloads remain for binary compatibility |
+| `CollectionsMarshal.AsSpan` for already-materialized argument snapshots (`Reflect.apply`, `Reflect.construct`, list path of `Function.prototype.apply`, callback replacement in the general RegExp path) | `Reflect.apply` probe, 50,000 calls: 8.80 MB → 5.20 MB allocated per run (176 → 104 B/call, −41%); median time 3.97 → 3.77 ms in one run, not separated from machine noise |
+
+The allocation figures are the reliable result; wall time on the developer machine varied by more than the expected
+gain. Verified: unit tests 652/652 on net8.0, net10.0 and net11.0. NativeAOT publish was not repeated because the local
+MSVC link step is unavailable; the AOT host still builds with the trimming/AOT analyzers enabled.
+
+## MoeJS v0.1.1 comparison (2026-12-04)
+
+MoeJS was updated from pseudo-version `9341716` (2026-11-09) to the tagged **v0.1.1** (2026-11-15, commit `b7f49c1`),
+and the Go runner now builds and runs on Windows as well. The comparison used the shared cross protocol on a Windows 11
+workstation (.NET 10.0.8 CoreCLR JIT, 16 logical cores, workstation GC; Go 1.25.4): 5 samples per workload, 40 ms target,
+500 ms minimum warm-up, 2 s warm-up cap. One run, so treat small differences as noise; the machine was a developer
+workstation. Warm time is the median of `main()` invocations; cold is new runtime + load + first call.
+
+**MoeJS/Jaunt warm geomean 1.25×** over the 55 workloads both engines completed (Jaunt faster on 41, MoeJS on 14; median
+ratio 1.16×). **MoeJS/Jaunt cold geomean 0.78×** (MoeJS faster on 33 of 55), because MoeJS shares one frozen intrinsic set
+per process while Jaunt builds mutable intrinsics per engine.
+
+| Category | Workloads | Warm geomean MoeJS/Jaunt | Cold geomean MoeJS/Jaunt |
+| --- | ---: | ---: | ---: |
+| async | 3 | 2.37 | 0.69 |
+| collections | 6 | 1.62 | 0.53 |
+| functional | 5 | 1.45 | 1.13 |
+| strings | 5 | 1.34 | 0.88 |
+| objects | 6 | 1.22 | 1.27 |
+| advanced | 5 | 1.16 | 0.27 |
+| apps | 10 | 1.13 | 0.72 |
+| compute | 15 | 1.02 | 0.96 |
+
+Largest Jaunt warm advantages: `collections/array-ops` 5.08×, `async/event-loop-scheduler` 3.78×,
+`functional/iterators-generators` 2.29×, `functional/exceptions` 1.97×, `async/promise-chains` 1.92×. MoeJS was faster on
+`advanced/dynamic-code` 0.72×, `compute/levenshtein` 0.80×, `compute/matmul` 0.80×, `compute/fannkuch` 0.81× and
+`compute/sieve` 0.87×; compute is the closest category overall.
+
+Not shared: Jaunt reports `advanced/intl-format` and `advanced/intl-collator-list` as errors on this host (Windows without
+an `Intl` global); MoeJS reports `advanced/iterator-helpers`, `advanced/temporal-basic` and `advanced/intl-collator-list` as
+errors. Every completed workload's result matched `expected.json`.
+
+The generated dashboard is `artifacts/cross-charts/compare.html` (light/dark, tooltips, per-chart tables) with
+`bench/cross/render_compare.py`; both remain local artifacts. This run is CoreCLR, not the NativeAOT comparison in the
+README's performance chart, so the two are not directly comparable.
+
+## Fourteenth pass: element kind, and where the remaining time goes (2026-12-04)
+
+`JsObject` now carries a one-byte `ElementKind` (`Array`, `TypedArray`, none). The interpreter's `GetElem`/`SetElem`,
+array-length IC, `arr.push`, array destructuring and array spread fast paths compare that field instead of repeatedly
+testing `is JsArray` / `is JsTypedArray`. Typed-array `matmul` had spent 6.4% of sampled time in
+`CastHelpers.IsInstanceOfClass`; the fast path targets exactly those tests.
+
+Controlled run-loop A/B on the same build/machine (two runs each, medians shown as the pair):
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| `compute/matmul` | 5.34 / 5.28 ms | **5.10 / 4.98 ms** |
+| `compute/fannkuch` | 24.54 / 24.53 ms | **24.30 / 24.06 ms** |
+| `compute/sieve` | 10.87 / 10.64 ms | 10.78 / 10.82 ms (noise) |
+| `apps/sudoku` | 131.4 / 133.8 ms | 131.9 / 132.4 ms (noise) |
+| `apps/state-reducer` | 71.2 / 72.2 ms | 70.4 / 71.4 ms (noise) |
+
+A full cross run after the element-kind change read 2.2% faster than the previous build; a later run after all three
+changes read 4.7% slower. The cross-run aggregate is dominated by workstation variance on this machine (even the MoeJS
+ratio moved between 1.20 and 1.28 across runs of the same corpus), so the controlled A/B numbers above are the
+evidence; do not read the full-run geomean as the effect of these changes. The comparison dashboard in
+`artifacts/cross-charts` predates this pass; it was not regenerated.
+
+Two follow-ups landed in the same pass:
+
+- **Smaller arrays.** `JsArray`'s queue/page-mode state moved from a per-array field into the object's rare-state bag
+  (`ObjectExtras`), so dense arrays no longer reserve 8 bytes for a mode they do not use. `apps/sudoku` allocation fell
+  from **41.99 MB to 40.65 MB per call (−3.2%)**; `state-reducer` changed by about −0.3%, and workloads with few
+  queue-mode arrays are effectively unchanged.
+- **Fused compound-assignment key handling.** `obj[key] op= value` used to emit a nullish check, a throw block and a
+  separate `ToPropertyKey`; it now emits one `ToPropertyKeyChk`. A focused typed-array `a[i] += i` loop improved from
+  **133.9 to 128.6 µs/run (−3.9%)**. `matmul` contains the same pattern but its other costs and machine noise dominate
+  the single-run difference.
+- **Literal element stores.** `a[j] = false` / `a[i] = 0`-style assignments now use one `SetElemK` instruction carrying
+  the constant and the result register instead of `LoadFalse`/`LoadInt` followed by `SetElem`. The opcode histogram
+  showed 348M `LoadFalse` executions in an 8 s `compute/sieve` loop; run-loop readings were 11.4–12.8 ms before and
+  11.4–12.0 ms after (five runs each, noisy workstation). The instruction removes one dispatch per inner-loop store;
+  the GC/LOH cost of the 4.8 MB sieve array still dominates.
+- **Hoisted array-index literals.** Loop-constant hoisting now also sees computed member indices such as `perm[0]`, so
+  the literal index is loaded once before the loop instead of on every test/access. This targets `fannkuch`-style
+  while loops; the disassembly shows `perm[0]` reusing a register instead of `LoadInt 0`, though wall-time readings on
+  this machine remain too noisy to quantify separately.
+- **Direct member bases.** When the base of a property/element access is a stable local register, code generation uses
+  that register instead of copying it to a temporary. Assignment targets require a `const` base (a later RHS write
+  cannot change the snapshot); reads also accept a non-`const` base when the computed key cannot mention it, and
+  captured/eval/with/TDZ cases keep the old copy path. `fannkuch` disassembly loses the `Mov` before several
+  `GetElem`/`SetElem` instructions; three run-loop readings were 23.2 ms against 27.6–31.4 ms for the immediately
+  preceding build in the same session. The deterministic part is the removed bytecode; the wall-time gap is larger
+  than the usual noise but still from a loaded workstation.
+
+### Where the time goes now
+
+Profiles (`dotnet-trace` sampled thread time, `--run-loop`; `--alloc-run <file> [function] [seconds]` samples
+`GCAllocationTick` types):
+
+- **`apps/state-reducer`**: 79% of samples in `Thread.PollGC`, 8.6% `RunLoop`, 5.6% `ArrayBuiltins.Iterate`;
+  allocations are **93.2% `JsValue[]`**. This workload is GC-bound: immutable updates allocate new result arrays.
+- **`apps/sudoku`**: 96% in `Thread.PollGC`; allocations are **59.9% `JsValue[]` + 35.1% `JsArray`** plus 3.3%
+  `IteratorRecord`. The recursion creates very many small option arrays; both the array object and its element store
+  are separate allocations.
+- **`compute/fannkuch`**: 98% of samples in `RunLoop`, no GC. This is the pure interpreter-dispatch case (array reads,
+  writes, index arithmetic, shifts); allocation work cannot help.
+- **`compute/sieve`**: 91% `RunLoop`, 5.3% in `Array.prototype.fill`; `new Array(300001).fill(true)` creates a
+  ~4.8 MB large-object array, so a gen2 collection occurs on nearly every run. The main loop is array read/write bound.
+- **`compute/matmul`**: 87% `RunLoop`; typed-array accesses and the element kind tests above.
+
+### Suggested next steps, in value order
+
+1. **Small-array allocation** (sudoku/state-reducer): the dominant cost is two allocations per small array
+   (`JsArray` + `JsValue[]`). An inline 4–8 element store or a single-allocation small-array representation is the
+   highest-leverage change for the slowest workloads, but it touches the interpreter's element fast paths and needs a
+   careful A/B. Moving the rare `JsArray._queue` into `ObjectExtras` (8 bytes per array) is the cheap first experiment.
+2. **Large-array/LOH policy** (sieve): page-mode storage for large `new Array(n)` results, or an exact-size fill path
+   that does not create a large contiguous object, could remove the per-run gen2 pause. A host `GCLOHThreshold` change
+   is possible but applies to both engines and is not an engine fix.
+3. **Interpreter dispatch for compute** (fannkuch/sieve): gather an opcode histogram (temporary counters or a sampling
+   profile with IL offsets) and try superinstructions for the hottest sequences. Past passes already fused compare+jump;
+   the remaining structural gap is the absence of an int32 representation, which is a large, risky change.
+4. **Array `for-of` iterator record** (sudoku/all array loops): `IteratorRecord` is allocated even when the array
+   fast path is used. A register-pair/array-index fast loop would remove the object and the `Close` machinery for
+   pristine dense arrays.
+5. **Compile/eval** (`advanced/dynamic-code` still 0.72× vs MoeJS): profile compile versus eval cache hit rates before
+   changing the compiler; the parser is already the dominant compile cost.
+6. **Cold start** is architectural: MoeJS shares a frozen intrinsic set per process, while Jaunt builds mutable
+   intrinsics per engine. Beating it would require shared immutable intrinsics with per-realm copy-on-write, not a
+   local optimization.
+
+These changes are in the working tree and pass the full unit suite (652/652) on net8.0, net10.0 and net11.0.

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Jaunt.Compiler;
@@ -523,7 +524,15 @@ public sealed partial class JsEngine : IDisposable
     }
 
     /// <summary>Reads the live export binding and invokes it.</summary>
-    public JsValue Invoke(JsExport export, params JsValue[] args)
+    public JsValue Invoke(JsExport export, params JsValue[] args) => InvokeExport(export, args);
+
+#if NET10_0_OR_GREATER
+    /// <summary>Reads the live export binding and invokes it; inline arguments need no array allocation.</summary>
+    [OverloadResolutionPriority(1)]
+    public JsValue Invoke(JsExport export, params ReadOnlySpan<JsValue> args) => InvokeExport(export, args);
+#endif
+
+    private JsValue InvokeExport(JsExport export, ReadOnlySpan<JsValue> args)
     {
         ArgumentNullException.ThrowIfNull(export);
         foreach (var a in args) EnsureOwned(a, nameof(args));

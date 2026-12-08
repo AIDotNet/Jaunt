@@ -3,7 +3,8 @@
 `run.sh` runs the self-written workloads in `workloads/` (no third-party or AGPL workloads; research doc §7) on Jaunt
 and Jint (`bench/Jaunt.Benchmarks --cross`) and on MoeJS (`moejs-runner`, Go), one engine after another, and checks
 every result against `expected.json` (produced with Node). It is a development harness; published comparisons are in
-[`docs/benchmarks.md`](../../docs/benchmarks.md).
+[`docs/benchmarks.md`](../../docs/benchmarks.md). Building the MoeJS runner needs Go 1.25 or later; the runner reports
+process CPU time on both Unix and Windows.
 
 ## Engine configurations (research doc §3.5: mutable and frozen intrinsics must not be compared silently)
 
@@ -11,7 +12,7 @@ every result against `expected.json` (produced with Node). It is a development h
 | --- | --- | --- |
 | Jaunt | this repository | `new JsEngine()` — `JsProfile.Standard`: **mutable** intrinsics, created per engine (lazily, per group) |
 | Jint | 4.17.0 | `new Engine()` — mutable intrinsics per engine, prepared scripts |
-| MoeJS | source `9341716` (2026-11-09; Go pseudo-version `v0.1.1-0.20261109125924-934171643e14`) | `moejs.NewRuntime(moejs.Options{})` — MoeJS's default: intrinsics built once per process, **deeply frozen and shared** by every runtime (`MutableIntrinsics: false`) |
+| MoeJS | `v0.1.1` (2026-11-15, commit `b7f49c1`) | `moejs.NewRuntime(moejs.Options{})` — MoeJS's default: intrinsics built once per process, **deeply frozen and shared** by every runtime (`MutableIntrinsics: false`) |
 
 So the per-runtime creation and first-call figures (`coldUs` in the raw output: new engine + load + first call; not a
 process cold start) compare engines that build per-engine mutable intrinsics (Jaunt, Jint) with one that shares a
@@ -22,6 +23,22 @@ generation) against MoeJS's default.
 
 Process cold start and the process-wide shared state of Jaunt are measured separately (`--cold`, see
 `docs/benchmarks.md`, "Cold start and shared costs").
+
+## Comparison charts
+
+`report.py` writes a `summary.json`; `render_compare.py` turns it into a self-contained HTML dashboard (inline SVG,
+light/dark, hover/focus tooltips and a data table per chart):
+
+```bash
+bench/cross/run.sh --engines jaunt --samples 5 --target-ms 40 --warm-ms 500
+python bench/cross/render_compare.py artifacts/cross/summary.json \
+    --out artifacts/cross-charts/compare.html \
+    --moejs "v0.1.1 (b7f49c1, 2026-11-15)"
+```
+
+For a shareable image, render the HTML with headless Chrome (or any browser) at a fixed viewport:
+`chrome --headless=new --screenshot=compare.png --window-size=1440,5600 file:///.../compare.html`.
+The dashboard uses the validated blue/red diverging pair for "Jaunt faster" / "MoeJS faster".
 
 ## NativeAOT vs CoreCLR JIT (`aot-vs-jit.sh`)
 

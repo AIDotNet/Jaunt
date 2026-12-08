@@ -210,6 +210,16 @@ internal sealed partial class CodeGen
         _ => null,
     };
 
+    /// <summary>The constant-table index of a literal assignment value, or null for a non-literal.</summary>
+    private int? LiteralValueIndex(Expression e) => e switch
+    {
+        BooleanLiteral b => _fb.ConstValue(b.Value ? JsValue.True : JsValue.False),
+        NullLiteral => _fb.ConstValue(JsValue.Null),
+        NumericLiteral n => _fb.Const(n.Value),
+        StringLiteral s => _fb.Const(s.Value),
+        _ => null,
+    };
+
     /// <summary>A numeric literal an int32 holds exactly (not -0, which has no int32 form).</summary>
     private static bool TryInt32Literal(Expression e, out int value)
     {
@@ -994,6 +1004,26 @@ internal sealed partial class CodeGen
         public int This;
     }
 
+    /// <summary>
+    /// A member base that already lives in a stable local register can be used directly: no Mov into a temporary.
+    /// A non-const binding is only safe when the key expression cannot write it; captured/eval/with bindings and TDZ
+    /// checks fall back to the normal copy.
+    /// </summary>
+    private bool TryDirectMemberBase(Expression objExpr, Expression? keyExpr, bool requireConst, out int reg)
+    {
+        reg = -1;
+        if (objExpr is not Identifier id) return false;
+        var res = ResolvedRef.Get(id);
+        var b = res.Binding;
+        if (b == null || b.Captured || b.Register < 0 || b.IsEvalDynamic || res.NeedsTdzCheck) return false;
+        if (b.Kind is BindingKind.FuncName or BindingKind.Import or BindingKind.PrivateName or BindingKind.Arguments) return false;
+        if (b.Scope.Kind is ScopeKind.Script or ScopeKind.Module or ScopeKind.With) return false;
+        if (requireConst && !b.IsConst) return false;
+        if (keyExpr != null && !b.IsConst && Mentions(keyExpr, id.Name)) return false;
+        reg = b.Register;
+        return true;
+    }
+
     private MemberTarget PrepareMemberTarget(MemberExpression me, bool deferKey = false)
     {
         var t = new MemberTarget { Key = -1, Ic = -1, This = -1 };
@@ -1017,8 +1047,11 @@ internal sealed partial class CodeGen
             }
             return t;
         }
-        t.Obj = Temp();
-        Expr(me.Object, t.Obj);
+        if (!TryDirectMemberBase(me.Object, me.Computed ? me.Property : null, requireConst: true, out t.Obj))
+        {
+            t.Obj = Temp();
+            Expr(me.Object, t.Obj);
+        }
         if (me.Property is PrivateIdentifier pid)
         {
             t.IsPrivate = true;
@@ -1031,12 +1064,8 @@ internal sealed partial class CodeGen
             if (me.Property is NumericLiteral or StringLiteral || deferKey) _fb.Emit(Op.Mov, t.Key, k); // simple assignment: PutValue converts
             else
             {
-                // the base is checked (ToObject) before the key is converted
-                int ok = _fb.NewLabel();
-                _fb.JumpIf(Op.JmpNotNullish, t.Obj, ok);
-                _fb.Emit(Op.ThrowTypeError, _fb.Const("Cannot read properties of null or undefined"));
-                _fb.Mark(ok);
-                _fb.Emit(Op.ToPropertyKey, t.Key, k);
+                // the base is checked (ToObject) before the key is converted; one opcode for both
+                _fb.Emit(Op.ToPropertyKeyChk, t.Key, t.Obj, k);
             }
         }
         else
@@ -1097,7 +1126,9 @@ internal sealed partial class CodeGen
             ResetTo(Math.Max(m, d0 + 1));
             return d0;
         }
-        int obj = Expr(me.Object);
+        int obj = TryDirectMemberBase(me.Object, me.Computed ? me.Property : null, requireConst: false, out int directObj) && (dst < 0 || dst != directObj)
+            ? directObj
+            : Expr(me.Object);
         if (me.Optional && _optionalExit >= 0) _fb.JumpIf(Op.JmpNullish, obj, _optionalExit);
         int d = dst >= 0 ? dst : Temp();
         _fb.Position(me);
@@ -1385,6 +1416,14 @@ internal sealed partial class CodeGen
             if (ae.Left is MemberExpression me)
             {
                 var t = PrepareMemberTarget(me, deferKey: true);
+                if (!t.IsSuper && !t.IsPrivate && t.Name is null && LiteralValueIndex(ae.Right) is { } lit)
+                {
+                    // literal store: the constant travels in the instruction, no Load* into a value register
+                    int result = dst >= 0 ? dst : Temp();
+                    _fb.Emit(Op.SetElemK, result, t.Obj, t.Key, lit, _fb.NewIc());
+                    ResetTo(Math.Max(m, result + 1));
+                    return result;
+                }
                 int v = Expr(ae.Right);
                 _fb.Position(ae);
                 WriteMemberTarget(t, v);
@@ -1900,7 +1939,7 @@ internal sealed partial class CodeGen
     }
 
     /// <summary>Emits <see cref="Op.Intrinsic"/> with the given operand registers (-1 = undefined) copied to a contiguous window.</summary>
-    private void EmitIntrinsic(int dst, Jaunt.Runtime.ClassIntrinsic id, params int[] args)
+    private void EmitIntrinsic(int dst, Jaunt.Runtime.ClassIntrinsic id, params ReadOnlySpan<int> args)
     {
         int start = Mark;
         foreach (var a in args)

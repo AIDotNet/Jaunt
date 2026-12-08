@@ -29,7 +29,9 @@ bar is the geometric mean, per category, of each workload's time divided by Jaun
 whose results match Node on all three engines are counted. Measured on an Apple M4 on 2026-11-10: the engines ran one after
 another in 3 interleaved rounds, and each figure is the median of those rounds. Jaunt was fastest on 34 workloads, MoeJS
 on 13 and QuickJS on 6. Script compilation is a different story: QuickJS compiles in about 0.88× Jaunt's time, and MoeJS
-matches Jaunt. Methodology and more comparisons are in [`docs/benchmarks.md`](docs/benchmarks.md).
+matches Jaunt. Methodology and more comparisons are in [`docs/benchmarks.md`](docs/benchmarks.md); the latest CoreCLR
+run against MoeJS **v0.1.1** measured a 1.25× warm MoeJS/Jaunt geomean and a 0.78× cold-start geomean (see
+["MoeJS v0.1.1 comparison"](docs/benchmarks.md#moejs-v011-comparison-2026-12-04)).
 
 ## Architecture (short)
 
@@ -78,7 +80,8 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 | `src/Jaunt.Generators` | Roslyn source generator for DTO bindings (diagnostics `JAUNT001`–`JAUNT005`) |
 | `tests/Jaunt.Tests` | xUnit: language semantics, API contracts, limits, isolation, modules, async, DTO/JSON, generator |
 | `samples/Jaunt.AotHost` | NativeAOT consumer host used by the release gate; its `bench` subcommand measures hot-path throughput under NativeAOT vs CoreCLR JIT |
-| `bench/Jaunt.Benchmarks` | BenchmarkDotNet suites + `--quick` harness, compared with Jint 4.17.0 |
+| `bench/Jaunt.Benchmarks` | BenchmarkDotNet suites + `--quick` harness, compared with Jint 4.17.0, plus the `--deep` suite |
+| `bench/deep` | deep-suite reference and chart renderer (`run.sh`, `render_charts.py`): tail latency, memory/GC, concurrency, compile scaling, host boundary, limits, soak |
 | `bench/cross` | shared workload corpus, cross-engine protocol (`dotnet/CrossProtocol.cs`), `run.sh` (Jaunt/Jint/MoeJS) and `aot-vs-jit.sh` (NativeAOT vs JIT) |
 | `tools/Jaunt.Test262` | test262 runner (pinned revision, feature-manifest skips, per-variant results) |
 | `eng/verify-aot.sh` | publishes the AOT host for net8.0/net10.0/net11.0, writes **new** JS after publishing, runs the native binaries |
@@ -91,6 +94,7 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 dotnet test tests/Jaunt.Tests                      # unit + contract tests
 ./eng/verify-aot.sh                                # NativeAOT gate (needs .NET 10 SDK; .NET 11 SDK via eng/sdk11)
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --quick
+dotnet run -c Release --project bench/Jaunt.Benchmarks -- --deep all
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --filter '*'   # BenchmarkDotNet
 bench/cross/aot-vs-jit.sh                          # hot-path throughput: NativeAOT binary vs the same host on CoreCLR
 git -C artifacts/test262 checkout 045bf6f9966ce3291b8fbc1e0403cd97b9201b00   # see docs/test262.md

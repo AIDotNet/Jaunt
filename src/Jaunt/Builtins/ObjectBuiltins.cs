@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Jaunt.Compiler;
 
 namespace Jaunt.Runtime;
@@ -433,7 +434,7 @@ internal static class FunctionBuiltins
         if (a[1].Ref is JsArray arr && arr.Dense && arr.Length <= arr.Items.Length && Array.IndexOf(arr.Items, JsValue.Empty, 0, (int)arr.Length) < 0)
             return fn.Call(a[0], new ReadOnlySpan<JsValue>(arr.Items, 0, (int)arr.Length).ToArray());
         var list = Operations.CreateListFromArrayLike(a.Realm, a[1]);
-        return fn.Call(a[0], list.ToArray());
+        return fn.Call(a[0], CollectionsMarshal.AsSpan(list));
     };
 
     public static void Setup(Realm r)

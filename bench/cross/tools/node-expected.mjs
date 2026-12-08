@@ -1,5 +1,5 @@
 // Runs every workload in Node (vm context) and writes expected checksums: node node-expected.mjs ../workloads ../expected.json
-import fs from 'node:fs'; import path from 'node:path'; import vm from 'node:vm';
+import fs from 'node:fs'; import path from 'node:path'; import vm from 'node:vm'; import { fileURLToPath } from 'node:url';
 const [dir, outFile] = process.argv.slice(2);
 const files = fs.readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.js')).sort();
 const res = {};
@@ -15,7 +15,7 @@ for (const f of files) {
   } catch (e) { res[name] = 'ERR ' + e.message; }
 }
 // Node has no Temporal: overrides hold results two independent engines (Jaunt, Jint) agree on.
-const ov = path.join(path.dirname(new URL(import.meta.url).pathname), 'expected-overrides.json');
+const ov = path.join(path.dirname(fileURLToPath(import.meta.url)), 'expected-overrides.json');
 if (fs.existsSync(ov)) Object.assign(res, JSON.parse(fs.readFileSync(ov, 'utf8')));
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 for (const [k, v] of Object.entries(res)) console.log(k.padEnd(34), v.length > 90 ? v.slice(0, 90) + '…' : v);

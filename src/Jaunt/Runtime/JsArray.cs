@@ -29,7 +29,7 @@ internal sealed class JsArray : JsObject
     /// calls <see cref="LeaveQueueMode"/> first. Invariants: Head + Length &lt;= Store.Length, every other slot is a hole,
     /// and Length &gt;= MinQueueLength / 2.
     /// </summary>
-    private sealed class QueueState(JsValue[] store)
+    internal sealed class ArrayQueueState(JsValue[] store)
     {
         public JsValue[] Store = store;
         public int Head;
@@ -73,7 +73,7 @@ internal sealed class JsArray : JsObject
     /// <summary>Gives this new, empty array <paramref name="length"/> elements stored in <paramref name="pages"/>.</summary>
     internal void AdoptPages(JsValue[][] pages, uint length)
     {
-        _queue = new QueueState(Array.Empty<JsValue>()) { Pages = pages };
+        ArrayQueue = new ArrayQueueState(Array.Empty<JsValue>()) { Pages = pages };
         Items = Array.Empty<JsValue>();
         Length = length;
     }
@@ -85,11 +85,11 @@ internal sealed class JsArray : JsObject
         var pages = new JsValue[4][];
         pages[0] = items.Length == PageSize ? items : items.AsSpan(0, PageSize).ToArray();
         if (items.Length > PageSize) pages[1] = items.AsSpan(PageSize).ToArray();
-        _queue = new QueueState(Array.Empty<JsValue>()) { Pages = pages };
+        ArrayQueue = new ArrayQueueState(Array.Empty<JsValue>()) { Pages = pages };
         Items = Array.Empty<JsValue>();
     }
 
-    private void PagedPush(QueueState q, in JsValue v)
+    private void PagedPush(ArrayQueueState q, in JsValue v)
     {
         if (Length >= MaxPushedPaged)
         {
@@ -128,7 +128,7 @@ internal sealed class JsArray : JsObject
 
     private void LeavePageMode(JsValue[][] pages)
     {
-        _queue = null;
+        ArrayQueue = null;
         int n = (int)Length;
         var items = new JsValue[n];
         for (int p = 0, at = 0; at < n; p++)
@@ -140,17 +140,25 @@ internal sealed class JsArray : JsObject
         Items = items;
     }
 
-    private QueueState? _queue;
+    /// <summary>Queue/page-mode state, kept in the object's rare-state bag so dense arrays do not pay for it.</summary>
+    private ArrayQueueState? ArrayQueue
+    {
+        get => Extras?.ArrayQueue;
+        set
+        {
+            if (value != null || Extras != null) (Extras ??= new ObjectExtras()).ArrayQueue = value;
+        }
+    }
     internal const int MinQueueLength = 64;
 
-    internal bool IsQueue => _queue != null;
+    internal bool IsQueue => ArrayQueue != null;
 
     internal void LeaveQueueMode()
     {
-        var q = _queue;
+        var q = ArrayQueue;
         if (q == null) return;
         if (q.Pages != null) { LeavePageMode(q.Pages); return; }
-        _queue = null;
+        ArrayQueue = null;
         var s = q.Store;
         int h = q.Head, n = (int)Length;
         if (h > 0)
@@ -164,7 +172,7 @@ internal sealed class JsArray : JsObject
     private bool TryEnterQueueMode()
     {
         if (Length < MinQueueLength || Length > (uint)Items.Length) return false;
-        _queue = new QueueState(Items);
+        ArrayQueue = new ArrayQueueState(Items);
         Items = Array.Empty<JsValue>();
         return true;
     }
@@ -172,9 +180,9 @@ internal sealed class JsArray : JsObject
     /// <summary>Removes the first element, which may be a hole (Empty). False when the array is too short for queue mode: the caller moves the elements. The caller has checked Dense, the prototypes, and that Length &gt; 0.</summary>
     internal bool TryQueueShift(out JsValue first)
     {
-        if (_queue?.Pages != null) LeaveQueueMode();
-        if (_queue == null && !TryEnterQueueMode()) { first = default; return false; }
-        var q = _queue!;
+        if (ArrayQueue?.Pages != null) LeaveQueueMode();
+        if (ArrayQueue == null && !TryEnterQueueMode()) { first = default; return false; }
+        var q = ArrayQueue!;
         ref var slot = ref q.Store[q.Head];
         first = slot;
         slot = JsValue.Empty;
@@ -188,7 +196,7 @@ internal sealed class JsArray : JsObject
     /// <summary>Prepends into the free slots before the head, when there are enough.</summary>
     internal bool TryQueueUnshift(ReadOnlySpan<JsValue> values)
     {
-        var q = _queue;
+        var q = ArrayQueue;
         if (q == null || q.Head < values.Length) return false;
         q.Head -= values.Length;
         q.Accesses = 0;
@@ -200,7 +208,7 @@ internal sealed class JsArray : JsObject
     /// <summary>Removes the last element in queue mode unless it is a hole (which reads through the prototype chain).</summary>
     internal bool TryQueuePop(out JsValue last)
     {
-        var q = _queue;
+        var q = ArrayQueue;
         if (q == null || q.Pages != null) { last = default; LeaveQueueMode(); return false; }
         ref var slot = ref q.Store[q.Head + (int)Length - 1];
         last = slot;
@@ -213,7 +221,7 @@ internal sealed class JsArray : JsObject
 
     private void QueuePush(JsValue v)
     {
-        var q = _queue!;
+        var q = ArrayQueue!;
         if (q.Pages != null) { PagedPush(q, v); return; }
         var s = q.Store;
         int n = (int)Length, end = q.Head + n;
@@ -248,7 +256,7 @@ internal sealed class JsArray : JsObject
     /// over the fast path. But an access right after the previous index is probably a loop over all elements, which
     /// is better off in the contiguous store soon, so those count more.
     /// </summary>
-    private bool CountAccess(QueueState q, uint index)
+    private bool CountAccess(ArrayQueueState q, uint index)
     {
         if (q.Pages == null) return ++q.Accesses <= Length / 8 + 8;
         q.Accesses += index == q.LastIndex + 1 ? SequentialAccessWeight : 1;
@@ -260,7 +268,7 @@ internal sealed class JsArray : JsObject
 
     private bool TryQueueGet(uint index, out JsValue value)
     {
-        var q = _queue!;
+        var q = ArrayQueue!;
         value = default;
         if (index >= Length || !CountAccess(q, index)) return false;
         value = q.Pages != null ? q.Pages[index >> PageShift][index & PageMask] : q.Store[q.Head + (int)index];
@@ -269,7 +277,7 @@ internal sealed class JsArray : JsObject
 
     private bool TryQueueSet(uint index, in JsValue value)
     {
-        var q = _queue!;
+        var q = ArrayQueue!;
         if (index >= Length || !CountAccess(q, index)) return false;
         ref var slot = ref q.Pages != null ? ref q.Pages[index >> PageShift][index & PageMask] : ref q.Store[q.Head + (int)index];
         if (slot.IsEmpty) return false;
@@ -283,8 +291,8 @@ internal sealed class JsArray : JsObject
     /// </summary>
     internal void SpliceDense(int start, int deleteCount, ReadOnlySpan<JsValue> insert, JsArray removed)
     {
-        if (_queue?.Pages != null) LeaveQueueMode();
-        var q = _queue;
+        if (ArrayQueue?.Pages != null) LeaveQueueMode();
+        var q = ArrayQueue;
         var s = q != null ? q.Store : Items;
         int h = q != null ? q.Head : 0, n = (int)Length, delta = insert.Length - deleteCount, tail = n - start - deleteCount;
         if (deleteCount > 0)
@@ -296,7 +304,7 @@ internal sealed class JsArray : JsObject
         {
             if (n >= MinQueueLength && start < tail && (delta < 0 ? (q != null || TryEnterQueueMode()) : q != null && h >= delta))
             {
-                q = _queue!;
+                q = ArrayQueue!;
                 Array.Copy(s, h, s, h - delta, start);
                 if (delta < 0) s.AsSpan(h, -delta).Fill(JsValue.Empty);
                 q.Head = h -= delta;
@@ -325,12 +333,14 @@ internal sealed class JsArray : JsObject
     public JsArray(Realm realm, int capacity = 0)
         : base(realm, exotic: true, realm.ArrayRootShape)
     {
+        ElementKind = ElementKindArray;
         Items = NewStore(realm, capacity);
     }
 
     public JsArray(Realm realm, int capacity, JsObject? proto)
         : base(realm, proto ?? realm.ArrayPrototype, exotic: true, uniqueShape: false)
     {
+        ElementKind = ElementKindArray;
         Items = NewStore(realm, capacity);
     }
 
@@ -381,14 +391,14 @@ internal sealed class JsArray : JsObject
     internal bool TryGetElement(uint index, out JsValue value)
     {
         if (TryGetDense(index, out value)) return true;
-        return _queue != null && TryGetPaged(index, out value);
+        return ArrayQueue != null && TryGetPaged(index, out value);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryGetPaged(uint index, out JsValue value)
     {
         value = default;
-        var pages = _queue!.Pages;
+        var pages = ArrayQueue!.Pages;
         if (pages == null || !Dense || index >= Length) return false;
         value = pages[index >> PageShift][index & PageMask];
         return value.IsNotEmpty;
@@ -439,8 +449,8 @@ internal sealed class JsArray : JsObject
         }
         if (Length >= (uint)Items.Length)
         {
-            if (_queue == null) GrowForPush();
-            if (_queue != null) { QueuePush(v); return; }
+            if (ArrayQueue == null) GrowForPush();
+            if (ArrayQueue != null) { QueuePush(v); return; }
         }
         JsValue.Store(ref Items[Length++], v);
     }
@@ -641,7 +651,7 @@ internal sealed class JsArray : JsObject
     public override JsValue GetIndex(uint index, JsValue receiver)
     {
         if (TryGetDense(index, out var v)) return v;
-        if (_queue != null)
+        if (ArrayQueue != null)
         {
             if (TryQueueGet(index, out v)) return v;
             LeaveQueueMode();
@@ -699,7 +709,7 @@ internal sealed class JsArray : JsObject
                 Items[index] = value;
                 return true;
             }
-            if (_queue != null)
+            if (ArrayQueue != null)
             {
                 if (TryQueueSet(index, value)) return true;
                 LeaveQueueMode();

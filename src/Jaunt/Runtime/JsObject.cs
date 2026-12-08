@@ -26,6 +26,8 @@ internal sealed class ObjectExtras
     public Shape? FunctionChildShape;
     /// <summary>Private class elements (#x): found by a scan for the name's identity, the end marked by a null name or the array's end.</summary>
     public PrivateElement[]? PrivateElements;
+    /// <summary>Queue/page-mode state of a <see cref="JsArray"/>; null for dense arrays.</summary>
+    public JsArray.ArrayQueueState? ArrayQueue;
 }
 
 internal struct PrivateElement
@@ -50,6 +52,9 @@ internal class JsObject
     internal bool IsPrototypeObject;
     /// <summary>True for exotic objects whose [[Get]]/[[Set]]/... are not purely shape-driven.</summary>
     internal readonly bool IsExotic;
+    /// <summary>Element kind used by the interpreter's GetElem/SetElem fast paths (0 for ordinary objects).</summary>
+    internal const byte ElementKindNone = 0, ElementKindArray = 1, ElementKindTypedArray = 2;
+    internal byte ElementKind;
     private int _identityHash;
 
     /// <summary>Stable per-object hash for Map/Set keys and other identity tables (see <see cref="Realm.NextIdentityHash"/>).</summary>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 
 namespace Jaunt.Runtime;
 
@@ -14,7 +15,7 @@ internal static class ReflectBuiltins
         {
             if (!a[0].IsFunction) throw JsErrors.TypeError(a.Realm, "Reflect.apply target is not callable");
             var args = Operations.CreateListFromArrayLike(a.Realm, a[2]);
-            return a.Realm.Vm.Call(a[0], a[1], args.ToArray());
+            return a.Realm.Vm.Call(a[0], a[1], CollectionsMarshal.AsSpan(args));
         });
         r.Method(reflect, "construct", 2, static (in NativeArgs a) =>
         {
@@ -23,7 +24,7 @@ internal static class ReflectBuiltins
             var nt = a.Length > 2 ? a[2] : a[0];
             if (!Operations.IsConstructor(nt)) throw JsErrors.TypeError(realm, "Reflect.construct newTarget is not a constructor");
             var args = Operations.CreateListFromArrayLike(realm, a[1]);
-            return realm.Vm.Construct(a[0], args.ToArray(), nt.AsObjectUnchecked);
+            return realm.Vm.Construct(a[0], CollectionsMarshal.AsSpan(args), nt.AsObjectUnchecked);
         });
         r.Method(reflect, "defineProperty", 3, static (in NativeArgs a) =>
         {

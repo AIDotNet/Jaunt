@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Acornima;
@@ -1099,7 +1100,7 @@ internal static class RegExpBuiltins
                 args.Add(new JsValue(position));
                 args.Add(new JsValue(s));
                 if (!namedCaptures.IsUndefined) args.Add(namedCaptures);
-                replacement = Operations.ToString(realm, realm.Vm.Call(replaceValue, JsValue.Undefined, args.ToArray()));
+                replacement = Operations.ToString(realm, realm.Vm.Call(replaceValue, JsValue.Undefined, CollectionsMarshal.AsSpan(args)));
             }
             else
             {

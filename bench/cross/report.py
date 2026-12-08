@@ -2,6 +2,10 @@
 """Merge cross-engine .jsonl results: print a table and write a summary JSON.
 usage: report.py out.json in1.jsonl [in2.jsonl ...]  (several passes of the same engine => per-field minimum)"""
 import json, sys, math
+try:
+    sys.stdout.reconfigure(encoding='utf-8')
+except Exception:
+    pass
 out, ins = sys.argv[1], sys.argv[2:]
 import os
 CPU = os.environ.get('METRIC') == 'cpu'   # METRIC=cpu: compare CPU time per call (robust when the machine is busy)

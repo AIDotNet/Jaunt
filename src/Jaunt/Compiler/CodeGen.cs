@@ -738,7 +738,7 @@ internal sealed partial class CodeGen
     /// Loads literal operands that occur in a loop (outside nested functions) into registers once, before the
     /// loop, so the loop body does not re-materialize them every iteration. Returns the previous maps to restore.
     /// </summary>
-    private (Dictionary<double, int>?, Dictionary<string, int>?) HoistLoopConstants(params Node?[] parts)
+    private (Dictionary<double, int>?, Dictionary<string, int>?) HoistLoopConstants(params ReadOnlySpan<Node?> parts)
     {
         var saved = (_loopConsts, _loopStringConsts);
         var nums = new List<double>();
@@ -755,6 +755,8 @@ internal sealed partial class CodeGen
             }
             else if (n is AssignmentExpression ae && ae.Operator != Operator.Assignment && ae.Right is NumericLiteral an && !nums.Contains(an.Value) && !(_loopConsts?.ContainsKey(an.Value) ?? false))
                 nums.Add(an.Value);
+            else if (n is MemberExpression { Computed: true, Property: NumericLiteral mn } && !nums.Contains(mn.Value) && !(_loopConsts?.ContainsKey(mn.Value) ?? false))
+                nums.Add(mn.Value);
             foreach (var c in n.ChildNodes) Scan(c, depth + 1);
         }
         foreach (var p in parts) Scan(p, 0);

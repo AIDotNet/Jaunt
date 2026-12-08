@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -64,7 +65,15 @@ public sealed class JsExecution : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Invokes a function within this scope.</summary>
-    public JsValue Invoke(JsFunction function, params JsValue[] args)
+    public JsValue Invoke(JsFunction function, params JsValue[] args) => InvokeFunction(function, args);
+
+#if NET10_0_OR_GREATER
+    /// <summary>Invokes a function within this scope; inline arguments need no array allocation.</summary>
+    [OverloadResolutionPriority(1)]
+    public JsValue Invoke(JsFunction function, params ReadOnlySpan<JsValue> args) => InvokeFunction(function, args);
+#endif
+
+    private JsValue InvokeFunction(JsFunction function, ReadOnlySpan<JsValue> args)
     {
         function.Check(_engine);
         foreach (var a in args) _engine.EnsureOwned(a, nameof(args));
@@ -75,7 +84,15 @@ public sealed class JsExecution : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Reads a live export and invokes it within this scope.</summary>
-    public JsValue Invoke(JsExport export, params JsValue[] args)
+    public JsValue Invoke(JsExport export, params JsValue[] args) => InvokeExport(export, args);
+
+#if NET10_0_OR_GREATER
+    /// <summary>Reads a live export and invokes it; inline arguments need no array allocation.</summary>
+    [OverloadResolutionPriority(1)]
+    public JsValue Invoke(JsExport export, params ReadOnlySpan<JsValue> args) => InvokeExport(export, args);
+#endif
+
+    private JsValue InvokeExport(JsExport export, ReadOnlySpan<JsValue> args)
     {
         export.Check(_engine);
         foreach (var a in args) _engine.EnsureOwned(a, nameof(args));

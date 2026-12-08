@@ -117,6 +117,7 @@ internal sealed class JsTypedArray : JsObject
     public JsTypedArray(Realm realm, JsObject proto, TypedKind kind, JsArrayBuffer buffer, int byteOffset, int length)
         : base(realm, proto, exotic: true, uniqueShape: false)
     {
+        ElementKind = ElementKindTypedArray;
         Kind = kind;
         Buffer = buffer;
         ByteOffset = byteOffset;

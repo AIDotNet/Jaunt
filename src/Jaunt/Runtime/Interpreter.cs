@@ -221,8 +221,9 @@ internal sealed partial class Vm
                                         continue;
                                     }
                                 }
-                                else if (ic.Kind == IcKind.ArrayLength && obj is JsArray la)
+                                else if (ic.Kind == IcKind.ArrayLength && obj.ElementKind == JsObject.ElementKindArray)
                                 {
+                                    var la = Unsafe.As<JsArray>(obj);
                                     Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = new JsValue((double)la.Length);
                                     ip = ref Unsafe.Add(ref ip, 5);
                                     continue;
@@ -284,13 +285,20 @@ internal sealed partial class Vm
                             {
                                 if (kv.IsNumber)
                                 {
-                                    if (ov.Ref is JsArray arr)
+                                    var eobj = Unsafe.As<JsObject>(ov.Ref!);
+                                    byte ekind = eobj.ElementKind;
+                                    if (ekind == JsObject.ElementKindArray)
                                     {
+                                        var arr = Unsafe.As<JsArray>(eobj);
                                         double dk = JsValue.LoadNumber(kv);
                                         uint idx = (uint)dk;
                                         if (idx == dk && arr.TryGetDense(idx, out var ev)) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), ev); ip = ref Unsafe.Add(ref ip, 5); continue; }
                                     }
-                                    else if (ov.Ref is JsTypedArray ta && TypedGetFast(ta, JsValue.LoadNumber(kv), ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)))) { ip = ref Unsafe.Add(ref ip, 5); continue; }
+                                    else if (ekind == JsObject.ElementKindTypedArray)
+                                    {
+                                        var ta = Unsafe.As<JsTypedArray>(eobj);
+                                        if (TypedGetFast(ta, JsValue.LoadNumber(kv), ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)))) { ip = ref Unsafe.Add(ref ip, 5); continue; }
+                                    }
                                 }
                                 // ordinary object with a computed key: cached (shape, key) → slot
                                 ref var ic = ref f.Feedback.Ics[Unsafe.Add(ref ip, 4)];
@@ -320,27 +328,40 @@ internal sealed partial class Vm
                             ref readonly var kv = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2));
                             if (ov.IsObject)
                             {
-                                if (kv.IsNumber && ov.Ref is JsArray arr && arr.Dense)
+                                if (kv.IsNumber)
                                 {
-                                    double dk = JsValue.LoadNumber(kv);
-                                    uint idx = (uint)dk;
-                                    if (idx == dk && idx < arr.Length && idx < (uint)arr.Items.Length && arr.Items[idx].IsNotEmpty)
+                                    var eobj = Unsafe.As<JsObject>(ov.Ref!);
+                                    byte ekind = eobj.ElementKind;
+                                    if (ekind == JsObject.ElementKindArray)
                                     {
-                                        JsValue.Store(ref arr.Items[idx], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
-                                        ip = ref Unsafe.Add(ref ip, 5);
-                                        continue;
+                                        var arr = Unsafe.As<JsArray>(eobj);
+                                        if (arr.Dense)
+                                        {
+                                            double dk = JsValue.LoadNumber(kv);
+                                            uint idx = (uint)dk;
+                                            if (idx == dk && idx < arr.Length && idx < (uint)arr.Items.Length && arr.Items[idx].IsNotEmpty)
+                                            {
+                                                JsValue.Store(ref arr.Items[idx], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
+                                                ip = ref Unsafe.Add(ref ip, 5);
+                                                continue;
+                                            }
+                                            // append (a[a.length] = v): no setters/indices can intercept on a clean prototype chain
+                                            if (idx == dk && idx == arr.Length && idx < uint.MaxValue - 1 && arr.LengthWritable && arr.Extensible
+                                                && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+                                            {
+                                                f.Pc = PcAt(ref code0, ref ip) + 1;
+                                                arr.Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
+                                                ip = ref Unsafe.Add(ref ip, 5);
+                                                continue;
+                                            }
+                                        }
                                     }
-                                    // append (a[a.length] = v): no setters/indices can intercept on a clean prototype chain
-                                    if (idx == dk && idx == arr.Length && idx < uint.MaxValue - 1 && arr.LengthWritable && arr.Extensible
-                                        && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+                                    else if (ekind == JsObject.ElementKindTypedArray)
                                     {
-                                        f.Pc = PcAt(ref code0, ref ip) + 1;
-                                        arr.Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
-                                        ip = ref Unsafe.Add(ref ip, 5);
-                                        continue;
+                                        var ta = Unsafe.As<JsTypedArray>(eobj);
+                                        if (TypedSetFast(ta, JsValue.LoadNumber(kv), Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)))) { ip = ref Unsafe.Add(ref ip, 5); continue; }
                                     }
                                 }
-                                else if (kv.IsNumber && ov.Ref is JsTypedArray ta && TypedSetFast(ta, JsValue.LoadNumber(kv), Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)))) { ip = ref Unsafe.Add(ref ip, 5); continue; }
                                 ref var ic = ref f.Feedback.Ics[Unsafe.Add(ref ip, 4)];
                                 if (ic.Kind == IcKind.KeyedOwnData)
                                 {
@@ -361,6 +382,77 @@ internal sealed partial class Vm
                             if (ov.IsNullOrUndefined && (kv.IsString || kv.IsNumber)) { thrown = NullishSetError(ov, kv); goto Unwind; }
                             SetElemSlow(ov, kv, Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)), f.T.IsStrict);
                             ip = ref Unsafe.Add(ref ip, 5);
+                            continue;
+                        }
+                        case Op.SetElemK:
+                        {
+                            int resultReg = Unsafe.Add(ref ip, 1);
+                            ref readonly var ov = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2));
+                            ref readonly var kv = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3));
+                            JsValue value = f.K[Unsafe.Add(ref ip, 4)];
+                            bool stored = false;
+                            if (ov.IsObject)
+                            {
+                                if (kv.IsNumber)
+                                {
+                                    var eobj = Unsafe.As<JsObject>(ov.Ref!);
+                                    byte ekind = eobj.ElementKind;
+                                    if (ekind == JsObject.ElementKindArray)
+                                    {
+                                        var arr = Unsafe.As<JsArray>(eobj);
+                                        if (arr.Dense)
+                                        {
+                                            double dk = JsValue.LoadNumber(kv);
+                                            uint idx = (uint)dk;
+                                            if (idx == dk && idx < arr.Length && idx < (uint)arr.Items.Length && arr.Items[idx].IsNotEmpty)
+                                            {
+                                                JsValue.Store(ref arr.Items[idx], value);
+                                                stored = true;
+                                            }
+                                            else if (idx == dk && idx == arr.Length && idx < uint.MaxValue - 1 && arr.LengthWritable && arr.Extensible
+                                                && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+                                            {
+                                                f.Pc = PcAt(ref code0, ref ip) + 1;
+                                                arr.Push(value);
+                                                stored = true;
+                                            }
+                                        }
+                                    }
+                                    else if (ekind == JsObject.ElementKindTypedArray)
+                                    {
+                                        var ta = Unsafe.As<JsTypedArray>(eobj);
+                                        if (TypedSetFast(ta, JsValue.LoadNumber(kv), value)) stored = true;
+                                    }
+                                }
+                                if (!stored)
+                                {
+                                    ref var ic = ref f.Feedback.Ics[Unsafe.Add(ref ip, 5)];
+                                    if (ic.Kind == IcKind.KeyedOwnData)
+                                    {
+                                        var obj = Unsafe.As<JsObject>(ov.Ref!);
+                                        if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Cell == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Cell, kv.Ref)))
+                                        {
+                                            JsValue.Store(ref obj.Slots[ic.Slot], value);
+                                            stored = true;
+                                        }
+                                    }
+                                    if (!stored)
+                                    {
+                                        f.Pc = PcAt(ref code0, ref ip) + 1;
+                                        SetElemKeyed(ov, kv, value, f.T.IsStrict, ref ic);
+                                        stored = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                f.Pc = PcAt(ref code0, ref ip) + 1;
+                                if (ov.IsNullOrUndefined && (kv.IsString || kv.IsNumber)) { thrown = NullishSetError(ov, kv); goto Unwind; }
+                                SetElemSlow(ov, kv, value, f.T.IsStrict);
+                                stored = true;
+                            }
+                            if (stored && resultReg >= 0) JsValue.Store(ref Unsafe.Add(ref r0, resultReg), value);
+                            ip = ref Unsafe.Add(ref ip, 6);
                             continue;
                         }
                         case Op.DefinePropK:
@@ -602,6 +694,22 @@ internal sealed partial class Vm
                             else if (a.IsString || a.IsSymbol) Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = a;
                             else { f.Pc = PcAt(ref code0, ref ip) + 1; Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = Operations.ToPropertyKeyValue(Realm, a); }
                             ip = ref Unsafe.Add(ref ip, 3);
+                            continue;
+                        }
+                        case Op.ToPropertyKeyChk:
+                        {
+                            // compound member targets: ToObject(base) must fail before the key is converted
+                            if (!Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2)).IsNotNullish)
+                            {
+                                f.Pc = PcAt(ref code0, ref ip) + 1;
+                                thrown = ErrorValue(ErrorKind.TypeError, "Cannot read properties of null or undefined");
+                                goto Unwind;
+                            }
+                            ref readonly var a = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3));
+                            if (a.IsNumber && Operations.IsArrayIndexNumber(JsValue.LoadNumber(a))) JsValue.StoreNumber(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), JsValue.LoadNumber(a));
+                            else if (a.IsString || a.IsSymbol) Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = a;
+                            else { f.Pc = PcAt(ref code0, ref ip) + 1; Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = Operations.ToPropertyKeyValue(Realm, a); }
+                            ip = ref Unsafe.Add(ref ip, 4);
                             continue;
                         }
 
@@ -945,13 +1053,17 @@ internal sealed partial class Vm
                                 }
                             }
                             // arr.push(v) on a plain array: append without building NativeArgs
-                            if (Unsafe.Add(ref ip, 6) == 1 && fv.Ref is JsBuiltin pb && ReferenceEquals(pb.Fn, ArrayBuiltins.PushFn) && ov.Ref is JsArray pa
-                                && pa.Dense && pa.LengthWritable && pa.Extensible && pa.Length < uint.MaxValue - 1 && !JsArray.ProtoChainMayHaveIndices(pa.Proto))
+                            if (Unsafe.Add(ref ip, 6) == 1 && fv.Ref is JsBuiltin pb && ReferenceEquals(pb.Fn, ArrayBuiltins.PushFn)
+                                && ov.IsObject && Unsafe.As<JsObject>(ov.Ref!).ElementKind == JsObject.ElementKindArray)
                             {
-                                pa.Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 5)));
-                                Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = new JsValue((double)pa.Length);
-                                ip = ref Unsafe.Add(ref ip, 7);
-                                continue;
+                                var pa = Unsafe.As<JsArray>(ov.Ref!);
+                                if (pa.Dense && pa.LengthWritable && pa.Extensible && pa.Length < uint.MaxValue - 1 && !JsArray.ProtoChainMayHaveIndices(pa.Proto))
+                                {
+                                    pa.Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 5)));
+                                    Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = new JsValue((double)pa.Length);
+                                    ip = ref Unsafe.Add(ref ip, 7);
+                                    continue;
+                                }
                             }
                             var rf = CallOutOfLoop(f, PcAt(ref code0, ref ip), fv);
                             if (rf != null) { f = rf; goto Reload; }
@@ -1032,7 +1144,8 @@ internal sealed partial class Vm
                         {
                             ref readonly var sv = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1));
                             int dst = Unsafe.Add(ref ip, 2), n = Unsafe.Add(ref ip, 3);
-                            if (sv.IsObject && sv.Ref is JsArray da && TryDestructDense(da, ref Unsafe.Add(ref r0, dst), n)) { ip = ref Unsafe.Add(ref ip, 4); continue; }
+                            if (sv.IsObject && Unsafe.As<JsObject>(sv.Ref!).ElementKind == JsObject.ElementKindArray
+                                && TryDestructDense(Unsafe.As<JsArray>(sv.Ref!), ref Unsafe.Add(ref r0, dst), n)) { ip = ref Unsafe.Add(ref ip, 4); continue; }
                             f.Pc = PcAt(ref code0, ref ip) + 1;
                             DestructArraySlow(sv, f.Regs, f.Base + dst, n);
                             ip = ref Unsafe.Add(ref ip, 4);
