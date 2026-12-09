@@ -232,7 +232,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var d = This<JsDuration>(a, "Temporal.Duration.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlBuiltins.FormatDuration(a.Realm, d.F, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlBuiltins.FormatDuration(a.Realm, d.F, a[0], a[1]));
             return Str(Temporal.DurationToString(d.F, -1));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));
@@ -435,7 +435,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var i = This<JsInstant>(a, "Temporal.Instant.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, i, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, i, a[0], a[1]));
             return Str(InstantToString(i.Ns, null, -1));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));

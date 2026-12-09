@@ -49,7 +49,7 @@ internal static class NumberBuiltins
         {
             double x = ThisNumber(a);
             // ECMA-402 20.2.1: format with a new %Intl.NumberFormat%(locales, options)
-            if (a.Realm.Intl != null) return new JsValue(IntlNumberFormat.CreateRecord(a.Realm, a[0], a[1]).Format(x));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return new JsValue(IntlNumberFormat.CreateRecord(a.Realm, a[0], a[1]).Format(x));
             return new JsValue(x.ToString("#,##0.###", CultureInfo.InvariantCulture));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => new JsValue(ThisNumber(a)));

@@ -29,9 +29,9 @@ public sealed partial class JsEngine : IDisposable
     private long _unhandled;
     private long _lastWork;
     private Exception? _faultCause;
-    private readonly JsValue[] _args1 = new JsValue[1];
-    private readonly JsValue[] _args2 = new JsValue[2];
-    private readonly JsValue[] _args3 = new JsValue[3];
+
+    [InlineArray(2)] private struct Args2 { private JsValue _e0; }
+    [InlineArray(3)] private struct Args3 { private JsValue _e0; }
 
     /// <summary>Creates an engine with default options.</summary>
     public JsEngine() : this(null) { }
@@ -188,7 +188,7 @@ public sealed partial class JsEngine : IDisposable
     private void ReportRejections()
     {
         var list = Realm.UnhandledRejections;
-        if (list.Count == 0) return;
+        if (list == null || list.Count == 0) return;
         var copy = list.ToArray();
         list.Clear();
         foreach (var p in copy)
@@ -328,7 +328,7 @@ public sealed partial class JsEngine : IDisposable
         if (v.IsObject && !ReferenceEquals(((JsObject)v.Ref!).Realm.Vm, realm.Vm))
             throw new ArgumentException("The value belongs to another engine (or a disposed one).", paramName);
         // Symbol.for symbols live in an engine's registry: another engine's would break Symbol.for/keyFor identity
-        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!realm.SymbolRegistry.TryGetValue(key, out var own) || !ReferenceEquals(own, sym)))
+        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!realm.TryGetRegisteredSymbol(key, out var own) || !ReferenceEquals(own, sym)))
             throw new ArgumentException("The registered symbol belongs to another engine.", paramName);
     }
 
@@ -339,7 +339,7 @@ public sealed partial class JsEngine : IDisposable
             throw new ArgumentException("The value belongs to another engine (or a disposed one).", paramName);
         if (v.IsObject && Volatile.Read(ref _state) == StateDisposed)
             throw new ObjectDisposedException(nameof(JsEngine));
-        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!Realm.SymbolRegistry.TryGetValue(key, out var own) || !ReferenceEquals(own, sym)))
+        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!Realm.TryGetRegisteredSymbol(key, out var own) || !ReferenceEquals(own, sym)))
             throw new ArgumentException("The registered symbol belongs to another engine.", paramName);
     }
 
@@ -444,7 +444,7 @@ public sealed partial class JsEngine : IDisposable
     {
         EnsureReadable();
         Realm.EnsureGlobal(name);
-        if (Realm.GlobalLex.TryGetValue(name, out var cell)) return cell.Value.IsEmpty ? JsValue.Undefined : cell.Value;
+        if (Realm.TryGetGlobalLex(name, out var cell)) return cell.Value.IsEmpty ? JsValue.Undefined : cell.Value;
         int idx = Realm.GlobalObject.FindOwn(name, out var flags);
         if (idx < 0 || (flags & PropFlags.Accessor) != 0) return JsValue.Undefined;
         return Realm.GlobalObject.ReadSlot(idx);
@@ -479,9 +479,7 @@ public sealed partial class JsEngine : IDisposable
     public JsValue Invoke(JsFunction function, JsValue arg0)
     {
         EnsureOwned(arg0, nameof(arg0));
-        _args1[0] = arg0;
-        try { return InvokeCore(function, JsValue.Undefined, _args1); }
-        finally { _args1[0] = default; }
+        return InvokeCore(function, JsValue.Undefined, new ReadOnlySpan<JsValue>(in arg0));
     }
 
     /// <summary>Invokes a function with two arguments.</summary>
@@ -489,10 +487,10 @@ public sealed partial class JsEngine : IDisposable
     {
         EnsureOwned(arg0, nameof(arg0));
         EnsureOwned(arg1, nameof(arg1));
-        _args2[0] = arg0;
-        _args2[1] = arg1;
-        try { return InvokeCore(function, JsValue.Undefined, _args2); }
-        finally { _args2[0] = default; _args2[1] = default; }
+        Args2 args = default;
+        args[0] = arg0;
+        args[1] = arg1;
+        return InvokeCore(function, JsValue.Undefined, args);
     }
 
     /// <summary>Invokes a function with three arguments.</summary>
@@ -501,11 +499,11 @@ public sealed partial class JsEngine : IDisposable
         EnsureOwned(arg0, nameof(arg0));
         EnsureOwned(arg1, nameof(arg1));
         EnsureOwned(arg2, nameof(arg2));
-        _args3[0] = arg0;
-        _args3[1] = arg1;
-        _args3[2] = arg2;
-        try { return InvokeCore(function, JsValue.Undefined, _args3); }
-        finally { Array.Clear(_args3); }
+        Args3 args = default;
+        args[0] = arg0;
+        args[1] = arg1;
+        args[2] = arg2;
+        return InvokeCore(function, JsValue.Undefined, args);
     }
 
     /// <summary>Invokes a function with any number of arguments.</summary>
@@ -575,7 +573,7 @@ public sealed partial class JsEngine : IDisposable
         LastWorkUnits = _lastWork,
         Executions = _executions,
         UnhandledRejections = _unhandled,
-        Modules = _modules.Count,
+        Modules = _modules?.Count ?? 0,
     };
 
     /// <summary>
@@ -616,8 +614,8 @@ public sealed partial class JsEngine : IDisposable
         if (Interlocked.Exchange(ref _disposeDone, 1) != 0) return;
         Vm.ClearJobs();
         Vm.ResetStack();
-        _modules.Clear();
-        Realm.GlobalLex.Clear();
+        _modules?.Clear();
+        Realm.ClearGlobalLex();
     }
 
     internal bool DisposeRequested => Volatile.Read(ref _disposeRequested) != 0;

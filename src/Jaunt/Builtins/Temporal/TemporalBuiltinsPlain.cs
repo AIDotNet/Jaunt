@@ -181,7 +181,7 @@ internal static partial class TemporalBuiltins
             return Str(Temporal.DateToString(d.Date) + Temporal.CalendarAnnotation(d.Calendar, show));
         });
         r.Method(proto, "toJSON", 0, static (in NativeArgs a) => { var d = This<JsPlainDate>(a, "Temporal.PlainDate.prototype.toJSON"); return Str(Temporal.DateToString(d.Date) + Temporal.CalendarAnnotation(d.Calendar, "auto")); });
-        r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) => { var d = This<JsPlainDate>(a, "Temporal.PlainDate.prototype.toLocaleString"); if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, d, a[0], a[1])); return Str(Temporal.DateToString(d.Date) + Temporal.CalendarAnnotation(d.Calendar, "auto")); });
+        r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) => { var d = This<JsPlainDate>(a, "Temporal.PlainDate.prototype.toLocaleString"); if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, d, a[0], a[1])); return Str(Temporal.DateToString(d.Date) + Temporal.CalendarAnnotation(d.Calendar, "auto")); });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));
     }
 
@@ -288,7 +288,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var t = This<JsPlainTime>(a, "Temporal.PlainTime.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, t, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, t, a[0], a[1]));
             return Str(Temporal.TimeToString(t.Time, -1));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));
@@ -425,7 +425,7 @@ internal static partial class TemporalBuiltins
             return Str(Temporal.DateTimeToString(rounded, dt.Calendar, p.Precision, showCal));
         });
         r.Method(proto, "toJSON", 0, static (in NativeArgs a) => { var dt = This<JsPlainDateTime>(a, "Temporal.PlainDateTime.prototype.toJSON"); return Str(Temporal.DateTimeToString(dt.DateTime, dt.Calendar, -1, "auto")); });
-        r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) => { var dt = This<JsPlainDateTime>(a, "Temporal.PlainDateTime.prototype.toLocaleString"); if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, dt, a[0], a[1])); return Str(Temporal.DateTimeToString(dt.DateTime, dt.Calendar, -1, "auto")); });
+        r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) => { var dt = This<JsPlainDateTime>(a, "Temporal.PlainDateTime.prototype.toLocaleString"); if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, dt, a[0], a[1])); return Str(Temporal.DateTimeToString(dt.DateTime, dt.Calendar, -1, "auto")); });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));
     }
 
@@ -539,7 +539,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var ym = This<JsPlainYearMonth>(a, "Temporal.PlainYearMonth.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, ym, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, ym, a[0], a[1]));
             return Str(YearMonthToString(ym, "auto"));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));
@@ -656,7 +656,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var md = This<JsPlainMonthDay>(a, "Temporal.PlainMonthDay.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, md, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, md, a[0], a[1]));
             return Str(MonthDayToString(md, "auto"));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));

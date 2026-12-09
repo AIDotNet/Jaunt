@@ -1,10 +1,29 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using Jaunt.Runtime;
 
 namespace Jaunt.Runtime;
+
+/// <summary>
+/// NativeAOT / ILLink trim feature switches. Both default to enabled; a host that does not use Intl or Temporal
+/// can set <c>Jaunt.EnableIntl</c> or <c>Jaunt.EnableTemporal</c> to <c>false</c> with <c>Trim="true"</c> to strip
+/// those subsystems (~8K LOC + tables) from NativeAOT binaries.
+/// </summary>
+internal static class FeatureSwitches
+{
+#if NET9_0_OR_GREATER
+    [FeatureSwitchDefinition("Jaunt.EnableIntl")]
+#endif
+    internal static bool IntlEnabled => !AppContext.TryGetSwitch("Jaunt.EnableIntl", out bool enabled) || enabled;
+
+#if NET9_0_OR_GREATER
+    [FeatureSwitchDefinition("Jaunt.EnableTemporal")]
+#endif
+    internal static bool TemporalEnabled => !AppContext.TryGetSwitch("Jaunt.EnableTemporal", out bool enabled) || enabled;
+}
 
 /// <summary>Creates the intrinsic objects and global bindings of a realm.</summary>
 internal enum IntrinsicGroup
@@ -106,8 +125,8 @@ internal static class Intrinsics
             case IntrinsicGroup.Globals: GlobalFunctions.Setup(r); break;
             case IntrinsicGroup.BigInt: BigIntBuiltins.Setup(r); break;
             case IntrinsicGroup.FunctionKinds: FunctionBuiltins.SetupFunctionKinds(r); break;
-            case IntrinsicGroup.Temporal: TemporalBuiltins.Setup(r); break;
-            case IntrinsicGroup.Intl: IntlBuiltins.Setup(r); break;
+            case IntrinsicGroup.Temporal: if (FeatureSwitches.TemporalEnabled) TemporalBuiltins.Setup(r); break;
+            case IntrinsicGroup.Intl: if (FeatureSwitches.IntlEnabled) IntlBuiltins.Setup(r); break;
             case IntrinsicGroup.ShadowRealm: ShadowRealms.Setup(r); break;
         }
     }

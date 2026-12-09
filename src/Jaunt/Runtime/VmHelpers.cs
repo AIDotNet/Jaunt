@@ -9,6 +9,93 @@ internal sealed partial class Vm
 {
     private const int MaxIcMisses = 8;
 
+    [InlineArray(8)] private struct SpreadArgs8 { private JsValue _e0; }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryGetDenseHoleFreeSpan(Realm realm, in JsValue src, out ReadOnlySpan<JsValue> span)
+    {
+        if (src.IsObject && Unsafe.As<JsObject>(src.Ref!).ElementKind == JsObject.ElementKindArray)
+        {
+            var sa = Unsafe.As<JsArray>(src.Ref!);
+            if (sa.Dense && sa.Length <= (uint)sa.Items.Length && realm.IsArrayIterationPristine(sa))
+            {
+                int n = (int)sa.Length;
+                var items = sa.Items;
+                for (int i = 0; i < n; i++)
+                    if (items[i].IsEmpty) { span = default; return false; }
+                span = new ReadOnlySpan<JsValue>(items, 0, n);
+                return true;
+            }
+        }
+        span = default;
+        return false;
+    }
+
+    /// <summary>Zero-allocation single-spread call <c>fn(...src)</c> when <paramref name="src"/> is a pristine dense hole-free array.</summary>
+    private JsValue CallSpread1(in JsValue fv, in JsValue thisValue, in JsValue src)
+    {
+        var realm = Realm;
+        if (TryGetDenseHoleFreeSpan(realm, src, out var span))
+        {
+            int n = span.Length;
+            Tick((int)Math.Min((uint)n, int.MaxValue));
+            if (n == 0) return CallValue(fv, thisValue, ReadOnlySpan<JsValue>.Empty);
+            // A plain closure's PushFrame copies arguments before any user code runs, so no temporary snapshot is needed.
+            if (fv.IsObject && fv.Ref is JsClosure c) return c.Call(thisValue, span);
+            if (n <= 8)
+            {
+                SpreadArgs8 tmp = default;
+                span.CopyTo(tmp);
+                return CallValue(fv, thisValue, ((ReadOnlySpan<JsValue>)tmp)[..n]);
+            }
+            var buf = TakeScratch(n);
+            span.CopyTo(buf);
+            try { return CallValue(fv, thisValue, new ReadOnlySpan<JsValue>(buf, 0, n)); }
+            finally { ReturnScratch(buf, n); }
+        }
+        var arr = new JsArray(realm);
+        var rec = IteratorRecord.Get(realm, src);
+        while (rec.Step(out var v)) { arr.Push(v); Tick(); }
+        return CallValue(fv, thisValue, arr.ContiguousElements());
+    }
+
+    /// <summary>Zero-allocation two-spread call <c>fn(...srcA, ...srcB)</c> when both operands are pristine dense hole-free arrays.</summary>
+    private JsValue CallSpread2(in JsValue fv, in JsValue thisValue, in JsValue srcA, in JsValue srcB)
+    {
+        var realm = Realm;
+        if (TryGetDenseHoleFreeSpan(realm, srcA, out var spanA) && TryGetDenseHoleFreeSpan(realm, srcB, out var spanB))
+        {
+            int na = spanA.Length, nb = spanB.Length;
+            long totalL = (long)na + nb;
+            Tick((int)Math.Min(totalL, int.MaxValue));
+            if (totalL == 0) return CallValue(fv, thisValue, ReadOnlySpan<JsValue>.Empty);
+            if (totalL <= 8)
+            {
+                int total = (int)totalL;
+                SpreadArgs8 tmp = default;
+                Span<JsValue> dst = tmp;
+                spanA.CopyTo(dst);
+                spanB.CopyTo(dst[na..]);
+                return CallValue(fv, thisValue, ((ReadOnlySpan<JsValue>)tmp)[..total]);
+            }
+            if (totalL <= realm.MaxArrayLength)
+            {
+                int total = (int)totalL;
+                var buf = TakeScratch(total);
+                spanA.CopyTo(buf);
+                spanB.CopyTo(buf.AsSpan(na));
+                try { return CallValue(fv, thisValue, new ReadOnlySpan<JsValue>(buf, 0, total)); }
+                finally { ReturnScratch(buf, total); }
+            }
+        }
+        var arr = new JsArray(realm);
+        var recA = IteratorRecord.Get(realm, srcA);
+        while (recA.Step(out var v)) { arr.Push(v); Tick(); }
+        var recB = IteratorRecord.Get(realm, srcB);
+        while (recB.Step(out var v)) { arr.Push(v); Tick(); }
+        return CallValue(fv, thisValue, arr.ContiguousElements());
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal JsValue CallValue(in JsValue fv, in JsValue thisValue, ReadOnlySpan<JsValue> args)
     {
@@ -90,10 +177,10 @@ internal sealed partial class Vm
     {
         var realm = Realm;
         realm.EnsureGlobal(name);
-        if (realm.GlobalLex.TryGetValue(name, out var cell))
+        if (realm.TryGetGlobalLex(name, out var cell))
         {
             ic.Kind = IcKind.GlobalCell;
-            ic.Cell = cell;
+            ic.Target = cell;
             if (cell.Value.IsEmpty) throw JsErrors.ReferenceError(realm, $"Cannot access '{name}' before initialization");
             return cell.Value;
         }
@@ -119,7 +206,7 @@ internal sealed partial class Vm
     {
         var realm = Realm;
         realm.EnsureGlobal(name);
-        if (realm.GlobalLex.TryGetValue(name, out var cell))
+        if (realm.TryGetGlobalLex(name, out var cell))
         {
             if (cell.Value.IsEmpty) throw JsErrors.ReferenceError(realm, $"Cannot access '{name}' before initialization");
             if (cell.IsConst) throw JsErrors.TypeError(realm, "Assignment to constant variable.");
@@ -194,45 +281,78 @@ internal sealed partial class Vm
         if (shape.IsUnique || shape.HasAccessors || shape.HasIndexKeys || shape.HasSymbolKeys) return false;
         int n = shape.Count;
         var slots = so.Slots;
-        if (target.GetType() == typeof(JsObject) && target.Dict == null && target.Extensible && excluded.Length == 0)
+        bool fastEmptyTarget = target.GetType() == typeof(JsObject) && target.Dict == null && target.Extensible && !target.IsPrototypeObject && target.Shape.Count == 0;
+        if (fastEmptyTarget)
         {
-            var ts = target.Shape;
-            if (ts.Count == 0 && ReferenceEquals(target.Realm, so.Realm) && ts.Role == shape.Role && ReferenceEquals(ts.Prototype, shape.Prototype) && !ts.IsUnique)
+            if (excluded.Length == 0)
             {
-                bool allDefault = true;
-                var flags = shape.Flags;
-                for (int i = 0; i < n; i++) if (flags[i] != PropFlags.Default) { allDefault = false; break; }
-                if (allDefault)
+                var ts = target.Shape;
+                if (ReferenceEquals(target.Realm, so.Realm) && ts.Role == shape.Role && ReferenceEquals(ts.Prototype, shape.Prototype) && !ts.IsUnique)
                 {
-                    if (n > 0)
+                    bool allDefault = true;
+                    var flags = shape.Flags;
+                    for (int i = 0; i < n; i++) if (flags[i] != PropFlags.Default) { allDefault = false; break; }
+                    if (allDefault)
                     {
-                        var copy = new JsValue[n + reserve];
-                        Array.Copy(slots, copy, n);
-                        target.Slots = copy;
-                        target.Shape = shape;
-                        Realm.ChargeProperties(n);
+                        if (n > 0)
+                        {
+                            var copy = new JsValue[n + reserve];
+                            Array.Copy(slots, copy, n);
+                            target.Slots = copy;
+                            target.Shape = shape;
+                            Realm.ChargeProperties(n);
+                        }
+                        Tick(n + 1);
+                        return true;
                     }
-                    Tick(n + 1);
-                    return true;
                 }
+            }
+            else if (n > 0)
+            {
+                // Object rest into a fresh empty object: pre-size exact slot count and append directly without PropertyDescriptor/FindOwn.
+                int kept = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if ((shape.Flags[i] & PropFlags.Enumerable) == 0) continue;
+                    if (!IsExcludedKey(shape.Keys[i], excluded)) kept++;
+                }
+                if (kept > 0)
+                {
+                    target.Slots = new JsValue[kept];
+                    for (int i = 0; i < n; i++)
+                    {
+                        if ((shape.Flags[i] & PropFlags.Enumerable) == 0) continue;
+                        var key = shape.Keys[i];
+                        if (IsExcludedKey(key, excluded)) continue;
+                        target.FastAdd(key, slots[i]);
+                    }
+                    Tick(kept);
+                }
+                return true;
             }
         }
         for (int i = 0; i < n; i++)
         {
             if ((shape.Flags[i] & PropFlags.Enumerable) == 0) continue;
             var key = shape.Keys[i];
-            bool skip = false;
-            foreach (var ex in excluded)
-            {
-                if (ex.IsString && key.Value is string ks && ks == ex.AsStringUnchecked) { skip = true; break; }
-                if (ex.IsSymbol && ReferenceEquals(ex.Ref, key.Value)) { skip = true; break; }
-                if (ex.IsNumber && key.Value is string kn && kn == NumberFormatting.ToString(ex.Num)) { skip = true; break; }   // array-index keys stay numeric
-            }
-            if (skip) continue;
+            if (excluded.Length > 0 && IsExcludedKey(key, excluded)) continue;
             target.CreateDataPropertyOrThrow(key, slots[i]);
             Tick();
         }
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsExcludedKey(in PropertyKey key, ReadOnlySpan<JsValue> excluded)
+    {
+        object kv = key.Value;
+        foreach (var ex in excluded)
+        {
+            if (ReferenceEquals(ex.Ref, kv)) return true;
+            if (ex.IsString && kv is string ks && ks == ex.AsStringUnchecked) return true;
+            if (ex.IsNumber && kv is string kn && kn == NumberFormatting.ToString(ex.Num)) return true;   // array-index keys stay numeric
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ named properties
@@ -255,7 +375,7 @@ internal sealed partial class Vm
     /// <summary>A miss of the site IC. A plain object at a megamorphic site is served here, ahead of the many cases of <see cref="GetPropGeneric"/>.</summary>
     internal JsValue GetPropSlow(in JsValue ov, in JsValue keyValue, ref IcEntry ic)
     {
-        if (ic.Kind == IcKind.Megamorphic && ov.IsObject && ov.Ref!.GetType() == typeof(JsObject) && keyValue.Ref is string ks)
+        if (ic.Kind == IcKind.Megamorphic && _np != null && ov.IsObject && ov.Ref!.GetType() == typeof(JsObject) && keyValue.Ref is string ks)
         {
             var obj = Unsafe.As<JsObject>(ov.Ref);
             var shape = obj.Shape;
@@ -300,7 +420,7 @@ internal sealed partial class Vm
                         var v = sp.ReadSlot(ps);
                         ic.Kind = IcKind.StringProtoData;
                         ic.Shape = sp.Shape;
-                        ic.Holder = sp;
+                        ic.Target = sp;
                         ic.Slot = ps;
                         ic.Epoch = Realm.ProtoEpoch;
                         return v;
@@ -314,7 +434,7 @@ internal sealed partial class Vm
         {
             ic.Kind = IcKind.ArrayLength;
             ic.Shape = null;
-            ic.Holder = null;
+            ic.Target = null;
             return new JsValue((double)arrObj.Length);
         }
         if (obj.Dict != null || !obj.CanCacheNamed(key)) return obj.Get(key, ov);
@@ -326,7 +446,8 @@ internal sealed partial class Vm
             if (keyValue.Ref is string ks && !obj.Shape.IsUnique)
             {
                 var shape = obj.Shape;
-                ref var e = ref _np[NamedHash(shape, ks)];
+                var np = _np ??= new NamedEntry[NamedCacheSize];
+                ref var e = ref np[NamedHash(shape, ks)];
                 if (ReferenceEquals(e.Shape, shape) && ReferenceEquals(e.Key, ks))
                 {
                     byte ck = e.Kind;
@@ -398,7 +519,7 @@ internal sealed partial class Vm
     // prototype results and absences). A shape is an immutable layout and names are the sites' constant strings
     // (matched by reference), so an entry is either exact or a miss.
     private const int NamedCacheSize = 1024;
-    private readonly NamedEntry[] _np = new NamedEntry[NamedCacheSize];
+    private NamedEntry[]? _np;
 
     private struct NamedEntry
     {
@@ -420,15 +541,15 @@ internal sealed partial class Vm
         return getter == null ? JsValue.Undefined : Call(JsValue.FromObject(getter), receiver, ReadOnlySpan<JsValue>.Empty);
     }
 
-    private void FillIc(ref IcEntry ic, byte kind, Shape shape, JsObject? holder, int slot)
+    private void FillIc(ref IcEntry ic, byte kind, Shape shape, object? target, int slot)
     {
         if (ic.Kind != IcKind.None && !ReferenceEquals(ic.Shape, shape))
         {
-            if (++ic.Misses > MaxIcMisses) { ic.Kind = IcKind.Megamorphic; ic.Shape = null; ic.Holder = null; return; }
+            if (++ic.Misses > MaxIcMisses) { ic.Kind = IcKind.Megamorphic; ic.Shape = null; ic.Target = null; return; }
         }
         ic.Kind = kind;
         ic.Shape = shape;
-        ic.Holder = holder;
+        ic.Target = target;
         ic.Slot = slot;
         ic.Epoch = Realm.ProtoEpoch;
     }
@@ -461,8 +582,7 @@ internal sealed partial class Vm
                 obj.AddOwnProperty(key, value, PropFlags.Default);
                 if (obj.Dict == null)
                 {
-                    FillIc(ref ic, IcKind.AddTransition, oldShape, null, oldShape.Count);
-                    ic.NewShape = obj.Shape;
+                    FillIc(ref ic, IcKind.AddTransition, oldShape, obj.Shape, oldShape.Count);
                 }
                 return;
             }
@@ -485,12 +605,17 @@ internal sealed partial class Vm
 
     // The store side of the Vm-wide named cache, for sites that cycle through shapes (a base class constructor assigning
     // fields of several subclasses): (shape, name) → own writable data slot, or append with the next shape while
-    // ProtoEpoch stands. Same exactness argument as the load side.
-    private readonly Shape?[] _nsShape = new Shape?[NamedCacheSize];
-    private readonly string?[] _nsKey = new string?[NamedCacheSize];
-    private readonly Shape?[] _nsNext = new Shape?[NamedCacheSize];
-    private readonly int[] _nsSlot = new int[NamedCacheSize];
-    private readonly int[] _nsEpoch = new int[NamedCacheSize];
+    // ProtoEpoch stands. Allocated lazily as one struct array (single cache line per lookup, 0 bytes for idle engines).
+    private struct NamedSetEntry
+    {
+        public Shape? Shape;
+        public string? Key;
+        public Shape? Next;
+        public int Slot;
+        public int Epoch;
+    }
+
+    private NamedSetEntry[]? _ns;
 
     private bool TrySetNamedCached(JsObject obj, in PropertyKey key, JsValue value)
     {
@@ -498,14 +623,15 @@ internal sealed partial class Vm
         var shape = obj.Shape;
         var ks = key.Value as string;
         if (ks == null || shape.IsUnique) return false;
-        int h = NamedHash(shape, ks);
-        if (ReferenceEquals(_nsShape[h], shape) && ReferenceEquals(_nsKey[h], ks))
+        var ns = _ns ??= new NamedSetEntry[NamedCacheSize];
+        ref var e = ref ns[NamedHash(shape, ks)];
+        if (ReferenceEquals(e.Shape, shape) && ReferenceEquals(e.Key, ks))
         {
-            var cachedNext = _nsNext[h];
-            if (cachedNext == null) { obj.Slots[_nsSlot[h]] = value; return true; }
-            if (_nsEpoch[h] == ProtoEpoch && obj.Extensible && !obj.IsPrototypeObject)
+            var cachedNext = e.Next;
+            if (cachedNext == null) { obj.Slots[e.Slot] = value; return true; }
+            if (e.Epoch == ProtoEpoch && obj.Extensible && !obj.IsPrototypeObject)
             {
-                int to = _nsSlot[h];
+                int to = e.Slot;
                 if (to >= obj.Slots.Length) GrowSlots(obj, to);
                 obj.Slots[to] = value;
                 obj.Shape = cachedNext;
@@ -518,14 +644,14 @@ internal sealed partial class Vm
         {
             if ((flags & (PropFlags.Accessor | PropFlags.Writable)) != PropFlags.Writable) return false;
             obj.Slots[slot] = value;
-            _nsShape[h] = shape; _nsKey[h] = ks; _nsNext[h] = null; _nsSlot[h] = slot;
+            e.Shape = shape; e.Key = ks; e.Next = null; e.Slot = slot;
             return true;
         }
         if (!obj.Extensible || obj.IsPrototypeObject || !CanAppendNamed(obj, key)) return false;
         obj.AddOwnProperty(key, value, PropFlags.Default);
         if (obj.Dict == null)
         {
-            _nsShape[h] = shape; _nsKey[h] = ks; _nsNext[h] = obj.Shape; _nsSlot[h] = shape.Count; _nsEpoch[h] = ProtoEpoch;
+            e.Shape = shape; e.Key = ks; e.Next = obj.Shape; e.Slot = shape.Count; e.Epoch = ProtoEpoch;
         }
         return true;
     }
@@ -576,11 +702,16 @@ internal sealed partial class Vm
     // array index), anything else takes the generic lookup and refreshes the entry.
 
     private const int KeyedCacheSize = 1024;
-    private readonly Shape?[] _kcShape = new Shape?[KeyedCacheSize];
-    private readonly object?[] _kcKey = new object?[KeyedCacheSize];
-    private readonly int[] _kcIndex = new int[KeyedCacheSize];
-    private readonly int[] _kcSlot = new int[KeyedCacheSize];
-    private readonly bool[] _kcWritable = new bool[KeyedCacheSize];
+    private struct KeyedEntry
+    {
+        public Shape? Shape;
+        public object? Key;
+        public int Index;
+        public int Slot;
+        public bool Writable;
+    }
+
+    private KeyedEntry[]? _kc;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int KeyedHash(Shape shape, object? keyRef, int index)
@@ -609,32 +740,32 @@ internal sealed partial class Vm
     private int KeyedSlot(JsObject obj, object? keyRef, int index, out bool writable)
     {
         var shape = obj.Shape;
-        int h = KeyedHash(shape, keyRef, index);
-        if (ReferenceEquals(_kcShape[h], shape) && ReferenceEquals(_kcKey[h], keyRef) && _kcIndex[h] == index)
+        var kc = _kc ??= new KeyedEntry[KeyedCacheSize];
+        ref var e = ref kc[KeyedHash(shape, keyRef, index)];
+        if (ReferenceEquals(e.Shape, shape) && ReferenceEquals(e.Key, keyRef) && e.Index == index)
         {
-            writable = _kcWritable[h];
-            return _kcSlot[h];
+            writable = e.Writable;
+            return e.Slot;
         }
         var key = keyRef != null ? new PropertyKey((string)keyRef) : PropertyKey.FromIndex((uint)index);
         int slot = obj.FindOwn(key, out var flags);
         writable = (flags & PropFlags.Writable) != 0;
         if (slot < 0 || (flags & PropFlags.Accessor) != 0) return -1;
-        _kcShape[h] = shape; _kcKey[h] = keyRef; _kcIndex[h] = index; _kcSlot[h] = slot; _kcWritable[h] = writable;
+        e.Shape = shape; e.Key = keyRef; e.Index = index; e.Slot = slot; e.Writable = writable;
         return slot;
     }
 
     private void FillKeyedIc(ref IcEntry ic, JsObject obj, object? keyRef, int index, int slot)
     {
         if (ic.Kind == IcKind.Megamorphic) return;
-        if (ic.Kind != IcKind.None && (!ReferenceEquals(ic.Shape, obj.Shape) || !ReferenceEquals(ic.Cell, keyRef) || ic.Epoch != index))
+        if (ic.Kind != IcKind.None && (!ReferenceEquals(ic.Shape, obj.Shape) || !ReferenceEquals(ic.Target, keyRef) || ic.Epoch != index))
         {
-            if (++ic.Misses > MaxIcMisses) { ic.Kind = IcKind.Megamorphic; ic.Shape = null; ic.Holder = null; ic.Cell = null; return; }
+            if (++ic.Misses > MaxIcMisses) { ic.Kind = IcKind.Megamorphic; ic.Shape = null; ic.Target = null; return; }
         }
         ic.Kind = IcKind.KeyedOwnData;
         ic.Shape = obj.Shape;
-        ic.Holder = null;
         ic.Slot = slot;
-        ic.Cell = keyRef;
+        ic.Target = keyRef;
         ic.Epoch = index;
     }
 
@@ -710,7 +841,7 @@ internal sealed partial class Vm
             int slot = ic.Slot;
             if (slot >= obj.Slots.Length) GrowSlots(obj, slot);
             JsValue.Store(ref obj.Slots[slot], value);
-            obj.Shape = ic.NewShape!;
+            obj.Shape = Unsafe.As<Shape>(ic.Target!);
             Realm.ChargeProperty();
             return;
         }
@@ -721,7 +852,7 @@ internal sealed partial class Vm
         {
             if (ic.Shape != null) ic.Misses++;
             ic.Shape = shape;
-            ic.NewShape = obj.Shape;
+            ic.Target = obj.Shape;
             ic.Slot = shape.Count;
         }
     }

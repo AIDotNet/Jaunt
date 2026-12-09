@@ -229,6 +229,17 @@ internal class JsObject
             if (Realm.TryBulkFill(this, key, value, flags)) return;
             if (Dict == null && !Shape.IsUnique) BeginBulk();
         }
+        AddOwnPropertyCore(key, value, flags);
+    }
+
+    internal void AddOwnPropertyAfterBulkMiss(in PropertyKey key, JsValue value, PropFlags flags)
+    {
+        if (Dict == null && !Shape.IsUnique) BeginBulk();
+        AddOwnPropertyCore(key, value, flags);
+    }
+
+    private void AddOwnPropertyCore(in PropertyKey key, JsValue value, PropFlags flags)
+    {
         if (Dict != null)
         {
             Dict.Add(key, value, flags);

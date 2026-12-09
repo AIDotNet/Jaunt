@@ -88,9 +88,8 @@ internal sealed class ScopeLayout
 internal struct IcEntry
 {
     public Shape? Shape;
-    public JsObject? Holder;
-    public Shape? NewShape;
-    public object? Cell;
+    /// <summary>Mutually exclusive payload by <see cref="Kind"/>: <see cref="JsObject"/> holder (proto/string IC), <see cref="Jaunt.Runtime.Shape"/> next shape (add/literal IC), <see cref="GlobalCell"/>, keyed string, template array, or compiled regex.</summary>
+    public object? Target;
     public int Slot;
     public int Epoch;
     public byte Kind;
@@ -192,8 +191,8 @@ internal sealed class JsClosure : JsFunctionObject
     public JsValue BoundThis;
     public JsObject? HomeObject;
     public ModuleInstance? Module;
-    public bool IsDerived;
-    public bool IsClassConstructor;
+    public bool IsDerived => Template.IsDerived;
+    public bool IsClassConstructor => Template.IsClassConstructor;
     /// <summary>What only classes with fields, derived constructors' arrows and arrows in a constructed function have (methods and module functions are common: their parts stay fields).</summary>
     private RareParts? _rare;
     public bool HasRareParts => _rare != null;
@@ -214,8 +213,6 @@ internal sealed class JsClosure : JsFunctionObject
         Template = t;
         Env = env;
         Feedback = fb;
-        IsClassConstructor = t.IsClassConstructor;
-        IsDerived = t.IsDerived;
     }
 
     /// <summary>
@@ -404,16 +401,19 @@ internal sealed class JsBuiltin : JsFunctionObject
 {
     public readonly NativeFn Fn;
     public readonly bool Constructor;
+    /// <summary>True only for Function.prototype.call and apply, which <see cref="Vm.TryPushRedirectedCall"/> redirects in-loop.</summary>
+    public readonly bool IsRedirected;
     public readonly string Name;
     public object? State;
     /// <summary>Set for host functions that start asynchronous host work (rejected in synchronous executions).</summary>
     public bool IsAsyncHost;
 
     public JsBuiltin(Realm realm, string name, int length, NativeFn fn, bool constructor = false, JsObject? proto = null)
-        : base(realm, realm.FunctionShapeFor(proto ?? realm.FunctionPrototype), 3)
+        : base(realm, realm.FunctionShapeFor(proto ?? realm.FunctionPrototype), constructor ? 3 : 2)
     {
         Fn = fn;
         Constructor = constructor;
+        IsRedirected = ReferenceEquals(fn, FunctionBuiltins.CallFn) || ReferenceEquals(fn, FunctionBuiltins.ApplyFn);
         Name = name;
         Slots[0] = new JsValue(length);
         Slots[1] = new JsValue(name);

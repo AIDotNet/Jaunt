@@ -158,18 +158,33 @@ internal sealed partial class Realm
     public JsObject? FunctionPrototypeHasInstance { get => _functionPrototypeHasInstance; set => _functionPrototypeHasInstance = value; }
 
     public JsObject GlobalObject = null!;
-    public readonly Dictionary<string, GlobalCell> GlobalLex = new(StringComparer.Ordinal);
+    private Dictionary<string, GlobalCell>? _globalLex;
     public int GlobalVersion;
     /// <summary>Prototype-mutation epoch; shared by every realm on the Vm so ICs see cross-realm prototype changes.</summary>
     public ref int ProtoEpoch => ref Vm.ProtoEpoch;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetGlobalLex(string name, out GlobalCell cell)
+    {
+        var lex = _globalLex;
+        if (lex != null) return lex.TryGetValue(name, out cell!);
+        cell = null!;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool HasGlobalLex(string name) => _globalLex != null && _globalLex.ContainsKey(name);
+
+    internal void ClearGlobalLex() => _globalLex?.Clear();
 
     /// <summary>See <see cref="ShapeFamily"/>.</summary>
     public readonly ShapeFamily Shapes;
     public Shape ObjectRootShape = null!;
     public Shape IterResultShape = null!;
     public Shape JsonContextShape = null!;
-    /// <summary>GlobalSymbolRegistry: agent-wide, so shared with every realm created on the same Vm.</summary>
-    public readonly Dictionary<string, JsSymbol> SymbolRegistry;
+    /// <summary>GlobalSymbolRegistry: agent-wide (owned lazily by <see cref="Vm"/>, shared with every realm on it).</summary>
+    internal bool TryGetRegisteredSymbol(string key, out JsSymbol symbol) => Vm.TryGetRegisteredSymbol(key, out symbol);
+    internal Dictionary<string, JsSymbol> SymbolRegistry => Vm.EnsureSymbolRegistry();
 
     // ---- accounting
     /// <summary>
@@ -197,18 +212,21 @@ internal sealed partial class Realm
     private Dictionary<ScriptTemplate, Feedback>? _scriptFeedback;
     private ScriptTemplate? _lastScript;
     private Feedback? _lastFeedback;
-    internal readonly List<JsPromise> UnhandledRejections = new();
+    private List<JsPromise>? _unhandledRejections;
+    internal List<JsPromise>? UnhandledRejections => _unhandledRejections;
 
     /// <summary>Non-null while intrinsics are being created (bulk layout mode).</summary>
     internal List<JsObject>? BulkObjects;
     private BulkTable? _bulkFill;          // object → filled slot count (predicted layout), -1 = generic path
     private BulkTable? _bulkOrdinal;       // object → ordinal within the current group
+    private BulkScratch? _bulkScratch;
 
     /// <summary>Tiny identity map for intrinsic setup (no object hash codes: avoids header inflation).</summary>
     private sealed class BulkTable
     {
         private JsObject[] _keys = new JsObject[16];
         private int[] _values = new int[16];
+        private LazyFunction?[]?[] _lazy = new LazyFunction?[]?[16];
         private int _count;
 
         public bool TryGetValue(JsObject o, out int value)
@@ -219,29 +237,73 @@ internal sealed partial class Realm
             return false;
         }
 
+        public bool TryGetFill(JsObject o, out int value, out LazyFunction?[]? lazy, out int entryIndex)
+        {
+            for (int i = _count - 1; i >= 0; i--)
+                if (ReferenceEquals(_keys[i], o)) { value = _values[i]; lazy = _lazy[i]; entryIndex = i; return true; }
+            value = 0;
+            lazy = null;
+            entryIndex = -1;
+            return false;
+        }
+
+        public void SetFillAt(int entryIndex, int value) => _values[entryIndex] = value;
+
+        public void Set(JsObject o, int value, LazyFunction?[]? lazy = null)
+        {
+            for (int i = _count - 1; i >= 0; i--)
+                if (ReferenceEquals(_keys[i], o)) { _values[i] = value; _lazy[i] = lazy; return; }
+            if (_count == _keys.Length)
+            {
+                Array.Resize(ref _keys, _count * 2);
+                Array.Resize(ref _values, _count * 2);
+                Array.Resize(ref _lazy, _count * 2);
+            }
+            _keys[_count] = o;
+            _values[_count] = value;
+            _lazy[_count++] = lazy;
+        }
+
         public int this[JsObject o]
         {
-            set
+            set => Set(o, value, null);
+        }
+
+        public void Clear()
+        {
+            if (_count > 0)
             {
-                for (int i = _count - 1; i >= 0; i--)
-                    if (ReferenceEquals(_keys[i], o)) { _values[i] = value; return; }
-                if (_count == _keys.Length) { Array.Resize(ref _keys, _count * 2); Array.Resize(ref _values, _count * 2); }
-                _keys[_count] = o;
-                _values[_count++] = value;
+                Array.Clear(_keys, 0, _count);
+                Array.Clear(_lazy, 0, _count);
+                _count = 0;
             }
         }
     }
+
+    private sealed class BulkScratch
+    {
+        public readonly List<JsObject> Objects = new(16);
+        public readonly BulkTable Fill = new();
+        public readonly BulkTable Ordinal = new();
+        public void Clear() { Objects.Clear(); Fill.Clear(); Ordinal.Clear(); }
+    }
+
+    [ThreadStatic] private static BulkScratch? t_bulkScratch;
     private int _bulkGroup;
     private int _bulkNext;
 
-    /// <summary>Process-wide builtin layouts: immutable key/flag arrays only (no realm references).</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), (PropertyKey[] Keys, PropFlags[] Flags)> s_sharedLayouts = new();
+    /// <summary>Process-wide builtin layouts: immutable key/flag arrays and shared LazyFunction slots (no realm references).</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), (PropertyKey[] Keys, PropFlags[] Flags, LazyFunction?[]? Lazy)> s_sharedLayouts = new();
 
     private void BeginBulk(int group)
     {
-        BulkObjects = new List<JsObject>(16);
-        _bulkFill = new BulkTable();
-        _bulkOrdinal = new BulkTable();
+        var scratch = t_bulkScratch;
+        if (scratch != null) t_bulkScratch = null;
+        else scratch = new BulkScratch();
+        _bulkScratch = scratch;
+        BulkObjects = scratch.Objects;
+        _bulkFill = scratch.Fill;
+        _bulkOrdinal = scratch.Ordinal;
         _bulkGroup = group;
         _bulkNext = 0;
     }
@@ -254,18 +316,18 @@ internal sealed partial class Realm
     internal bool TryBulkFill(JsObject o, in PropertyKey key, JsValue value, PropFlags flags)
     {
         var fill = _bulkFill!;
-        if (fill.TryGetValue(o, out int filled))
+        if (fill.TryGetFill(o, out int filled, out _, out int entryIdx))
         {
             if (filled < 0) return false;
             var shape = o.Shape;
             if (filled < shape.Count && shape.Flags[filled] == flags && shape.Keys[filled].Equals(key))
             {
                 o.Slots[filled] = value;
-                fill[o] = filled + 1;
+                fill.SetFillAt(entryIdx, filled + 1);
                 return true;
             }
             o.AbandonPredictedLayout(filled);
-            fill[o] = -1;
+            fill.SetFillAt(entryIdx, -1);
             return false;
         }
         if (o.Dict != null || o.Shape.IsUnique || o.Shape.IsShared && o.Shape.Count != 0 && !(o is JsBuiltin && o.Shape.Count == 2)) return false;
@@ -282,7 +344,57 @@ internal sealed partial class Realm
             {
                 o.InstallPredictedLayout(Shape.CreateFromArrays(proto, cached.Keys, cached.Flags), existing);
                 o.Slots[existing] = value;
-                fill[o] = existing + 1;
+                fill.Set(o, existing + 1, cached.Lazy);
+                BulkObjects!.Add(o);
+                return true;
+            }
+        }
+        fill[o] = -1;
+        return false;
+    }
+
+    /// <summary>
+    /// Fast path for <see cref="Method(JsObject, string, int, NativeFn)"/> during bulk intrinsic setup: reuses the
+    /// process-wide <see cref="LazyFunction"/> stored alongside the predicted layout with an O(1) slot check (no hash lookup, no allocation).
+    /// </summary>
+    private bool TryBulkFillMethod(JsObject o, string name, int length, NativeFn fn)
+    {
+        var fill = _bulkFill!;
+        if (fill.TryGetFill(o, out int filled, out var lazy, out int entryIdx))
+        {
+            if (filled < 0) return false;
+            var shape = o.Shape;
+            if (filled < shape.Count && shape.Flags[filled] == PropFlags.Hidden && shape.Keys[filled].Equals(name))
+            {
+                var lf = lazy != null ? lazy[filled] : null;
+                if (lf == null || !ReferenceEquals(lf.Fn, fn) || lf.Length != length || !string.Equals(lf.Name, name, StringComparison.Ordinal))
+                    lf = new LazyFunction(name, length, fn);
+                o.Slots[filled] = new JsValue(JsTag.Empty, 0, lf);
+                fill.SetFillAt(entryIdx, filled + 1);
+                return true;
+            }
+            o.AbandonPredictedLayout(filled);
+            fill.SetFillAt(entryIdx, -1);
+            return false;
+        }
+        if (o.Dict != null || o.Shape.IsUnique || o.Shape.IsShared && o.Shape.Count != 0 && !(o is JsBuiltin && o.Shape.Count == 2)) return false;
+        int ordinal = _bulkNext++;
+        _bulkOrdinal![o] = ordinal;
+        var proto = o.Proto;
+        if (s_sharedLayouts.TryGetValue((_bulkGroup, ordinal), out var cached) && cached.Keys.Length > o.Shape.Count)
+        {
+            int existing = o.Shape.Count;
+            bool prefixOk = true;
+            for (int i = 0; i < existing; i++)
+                if (!cached.Keys[i].Equals(o.Shape.Keys[i]) || cached.Flags[i] != o.Shape.Flags[i]) { prefixOk = false; break; }
+            if (prefixOk && cached.Keys[existing].Equals(name) && cached.Flags[existing] == PropFlags.Hidden)
+            {
+                o.InstallPredictedLayout(Shape.CreateFromArrays(proto, cached.Keys, cached.Flags), existing);
+                var lf = cached.Lazy != null ? cached.Lazy[existing] : null;
+                if (lf == null || !ReferenceEquals(lf.Fn, fn) || lf.Length != length || !string.Equals(lf.Name, name, StringComparison.Ordinal))
+                    lf = new LazyFunction(name, length, fn);
+                o.Slots[existing] = new JsValue(JsTag.Empty, 0, lf);
+                fill.Set(o, existing + 1, cached.Lazy);
                 BulkObjects!.Add(o);
                 return true;
             }
@@ -296,21 +408,44 @@ internal sealed partial class Realm
         var list = BulkObjects!;
         var fill = _bulkFill!;
         var ordinals = _bulkOrdinal!;
+        var scratch = _bulkScratch!;
         int group = _bulkGroup;
         BulkObjects = null;
         _bulkFill = null;
         _bulkOrdinal = null;
-        foreach (var o in list)
+        _bulkScratch = null;
+        try
         {
-            if (ReferenceEquals(o, GlobalObject)) continue;
-            if (fill.TryGetValue(o, out int filled) && filled >= 0)
+            foreach (var o in list)
             {
-                if (filled != o.Shape.Count) o.AbandonPredictedLayout(filled); // predicted layout not completed
-                else { if (o.IsPrototypeObject) ProtoEpoch++; continue; }
+                if (ReferenceEquals(o, GlobalObject)) continue;
+                if (fill.TryGetValue(o, out int filled) && filled >= 0)
+                {
+                    if (filled != o.Shape.Count) o.AbandonPredictedLayout(filled); // predicted layout not completed
+                    else { if (o.IsPrototypeObject) ProtoEpoch++; continue; }
+                }
+                o.CompactToShape(null);
+                if (o.Dict == null && ordinals.TryGetValue(o, out int ordinal))
+                {
+                    LazyFunction?[]? lazy = null;
+                    var slots = o.Slots;
+                    for (int i = 0; i < o.Shape.Count; i++)
+                    {
+                        if (slots[i].IsEmpty && slots[i].Ref is LazyFunction lf)
+                        {
+                            lazy ??= new LazyFunction?[o.Shape.Count];
+                            lazy[i] = lf;
+                        }
+                    }
+                    s_sharedLayouts.TryAdd((group, ordinal), (o.Shape.Keys, o.Shape.Flags, lazy));
+                }
+                if (o.IsPrototypeObject) ProtoEpoch++;
             }
-            o.CompactToShape(null);
-            if (o.Dict == null && ordinals.TryGetValue(o, out int ordinal)) s_sharedLayouts.TryAdd((group, ordinal), (o.Shape.Keys, o.Shape.Flags));
-            if (o.IsPrototypeObject) ProtoEpoch++;
+        }
+        finally
+        {
+            scratch.Clear();
+            t_bulkScratch ??= scratch;
         }
     }
 
@@ -326,12 +461,10 @@ internal sealed partial class Realm
         if (parent == null)
         {
             Vm = new Vm(this);
-            SymbolRegistry = new Dictionary<string, JsSymbol>(StringComparer.Ordinal);
         }
         else
         {
             Vm = parent.Vm;
-            SymbolRegistry = parent.SymbolRegistry;
             Engine = parent.Engine;
             MaxStringLength = parent.MaxStringLength;
             TimeZone = parent.TimeZone;
@@ -352,26 +485,27 @@ internal sealed partial class Realm
 
     // ------------------------------------------------------------------ lazy intrinsic groups
 
-    private readonly bool[] _groupsInitialized = new bool[(int)IntrinsicGroup.Count_];
+    private uint _groupsMask;
 
-    internal void MarkGroupInitialized(IntrinsicGroup g) => _groupsInitialized[(int)g] = true;
+    internal void MarkGroupInitialized(IntrinsicGroup g) => _groupsMask |= 1u << (int)g;
 
     /// <summary>Initializes a builtin group if needed; allocations are not charged to user code.</summary>
     internal Realm Ensure(IntrinsicGroup g)
     {
-        if (_groupsInitialized[(int)g]) return this;
-        _groupsInitialized[(int)g] = true;
+        uint bit = 1u << (int)g;
+        if ((_groupsMask & bit) != 0) return this;
+        _groupsMask |= bit;
         long saved = TrackedBytes;
         bool acc = _accounting;
         _accounting = false;
         int savedVersion = GlobalVersion;
-        var outer = (BulkObjects, _bulkFill, _bulkOrdinal, _bulkGroup, _bulkNext);
+        var outer = (BulkObjects, _bulkFill, _bulkOrdinal, _bulkScratch, _bulkGroup, _bulkNext);
         BeginBulk((int)g);
         try { Intrinsics.SetupGroup(this, g); }
         finally
         {
             EndBulk();
-            (BulkObjects, _bulkFill, _bulkOrdinal, _bulkGroup, _bulkNext) = outer;
+            (BulkObjects, _bulkFill, _bulkOrdinal, _bulkScratch, _bulkGroup, _bulkNext) = outer;
             TrackedBytes = saved;
             _accounting = acc;
             GlobalVersion = savedVersion + 1;
@@ -381,7 +515,7 @@ internal sealed partial class Realm
 
     internal void EnsureGlobal(string name)
     {
-        if (Intrinsics.GlobalGroups.TryGetValue(name, out var g) && !_groupsInitialized[(int)g]) Ensure(g);
+        if (Intrinsics.GlobalGroups.TryGetValue(name, out var g) && (_groupsMask & (1u << (int)g)) == 0) Ensure(g);
     }
 
     internal void EnsureAllGroups()
@@ -554,10 +688,11 @@ internal sealed partial class Realm
 
     public void InitGlobalLexical(string name, JsValue value)
     {
-        if (!GlobalLex.TryGetValue(name, out var cell))
+        var lex = _globalLex ??= new Dictionary<string, GlobalCell>(StringComparer.Ordinal);
+        if (!lex.TryGetValue(name, out var cell))
         {
             cell = new GlobalCell();
-            GlobalLex[name] = cell;
+            lex[name] = cell;
             GlobalVersion++;
         }
         cell.Value = value;
@@ -567,20 +702,24 @@ internal sealed partial class Realm
     public void InstantiateScript(ScriptTemplate s)
     {
         var g = GlobalObject;
+        var lex = _globalLex;
         foreach (var n in s.LexNames) EnsureGlobal(n);
         foreach (var n in s.VarNames) EnsureGlobal(n);
         foreach (var n in s.FunctionNames) EnsureGlobal(n);
         for (int i = 0; i < s.LexNames.Length; i++)
         {
             var name = s.LexNames[i];
-            if (GlobalLex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
+            if (lex != null && lex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
             int idx = g.FindOwn(name, out var f);
             if (idx >= 0 && (f & PropFlags.Configurable) == 0) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
         }
-        foreach (var name in s.VarNames)
-            if (GlobalLex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
-        foreach (var name in s.FunctionNames)
-            if (GlobalLex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
+        if (lex != null)
+        {
+            foreach (var name in s.VarNames)
+                if (lex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
+            foreach (var name in s.FunctionNames)
+                if (lex.ContainsKey(name)) throw JsErrors.SyntaxError(this, $"Identifier '{name}' has already been declared");
+        }
         // CanDeclareGlobalFunction / CanDeclareGlobalVar: checked before any binding is created
         for (int i = s.FunctionNames.Length - 1; i >= 0; i--)
         {
@@ -606,11 +745,15 @@ internal sealed partial class Realm
             if (!g.HasOwnProperty(name))
                 g.DefinePropertyOrThrow(name, PropertyDescriptor.Data(JsValue.Undefined, PropFlags.Writable | PropFlags.Enumerable));
         }
-        for (int i = 0; i < s.LexNames.Length; i++)
+        if (s.LexNames.Length > 0)
         {
-            GlobalLex[s.LexNames[i]] = new GlobalCell { IsConst = s.LexIsConst[i] };
+            lex ??= _globalLex = new Dictionary<string, GlobalCell>(StringComparer.Ordinal);
+            for (int i = 0; i < s.LexNames.Length; i++)
+            {
+                lex[s.LexNames[i]] = new GlobalCell { IsConst = s.LexIsConst[i] };
+            }
+            GlobalVersion++;
         }
-        if (s.LexNames.Length > 0) GlobalVersion++;
     }
 
     // ------------------------------------------------------------------ helpers
@@ -629,6 +772,13 @@ internal sealed partial class Realm
     /// <summary>Defines a builtin method whose function object is created lazily on first read.</summary>
     public void Method(JsObject target, string name, int length, NativeFn fn)
     {
+        if (BulkObjects != null)
+        {
+            ChargeProperty();
+            if (TryBulkFillMethod(target, name, length, fn)) return;
+            target.AddOwnPropertyAfterBulkMiss(name, new JsValue(JsTag.Empty, 0, new LazyFunction(name, length, fn)), PropFlags.Hidden);
+            return;
+        }
         target.AddOwnProperty(name, new JsValue(JsTag.Empty, 0, new LazyFunction(name, length, fn)), PropFlags.Hidden);
     }
 
@@ -814,7 +964,7 @@ internal sealed partial class Realm
 
     public void TrackRejection(JsPromise p, bool handled)
     {
-        if (handled) UnhandledRejections.Remove(p);
-        else UnhandledRejections.Add(p);
+        if (handled) _unhandledRejections?.Remove(p);
+        else (_unhandledRejections ??= new List<JsPromise>()).Add(p);
     }
 }

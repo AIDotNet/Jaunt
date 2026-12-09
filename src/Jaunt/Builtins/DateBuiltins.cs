@@ -434,7 +434,7 @@ internal static class DateBuiltins
     private static string ToLocale(in NativeArgs a, int kind, string fallbackFormat)
     {
         double t = ThisDate(a).Time;
-        if (a.Realm.Intl != null) return IntlDateTimeFormat.DateToLocaleString(a.Realm, t, a[0], a[1], kind);
+        if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return IntlDateTimeFormat.DateToLocaleString(a.Realm, t, a[0], a[1], kind);
         return LocaleString(a.Realm, t, fallbackFormat);
     }
 

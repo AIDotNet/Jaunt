@@ -114,20 +114,21 @@ public sealed class JsDictionaryModuleResolver : IJsModuleResolver
 
 public sealed partial class JsEngine
 {
-    private readonly Dictionary<string, ModuleInstance> _modules = new(StringComparer.Ordinal);
+    private Dictionary<string, ModuleInstance>? _modules;
 
     private ModuleInstance Instantiate(string id, JsModule module, object? resolver)
     {
-        if (_modules.TryGetValue(id, out var existing))
+        var modules = _modules ??= new Dictionary<string, ModuleInstance>(StringComparer.Ordinal);
+        if (modules.TryGetValue(id, out var existing))
         {
             if (!ReferenceEquals(existing.Template, module.Template))
                 throw new InvalidOperationException($"Module id '{id}' is already bound to a different module template in this engine.");
             return existing;
         }
-        if (_modules.Count >= _options.Limits.MaxModules)
-            throw new JsLimitExceededException(JsLimitKind.Modules, $"Module graph exceeds the limit of {_options.Limits.MaxModules} modules.", _modules.Count + 1, _options.Limits.MaxModules);
+        if (modules.Count >= _options.Limits.MaxModules)
+            throw new JsLimitExceededException(JsLimitKind.Modules, $"Module graph exceeds the limit of {_options.Limits.MaxModules} modules.", modules.Count + 1, _options.Limits.MaxModules);
         var m = new ModuleInstance(id, module.Template) { Resolver = resolver };
-        _modules[id] = m;
+        modules[id] = m;
         return m;
     }
 

@@ -8,6 +8,11 @@ namespace Jaunt.Runtime;
 
 internal static class ArrayBuiltins
 {
+    [InlineArray(2)] private struct Args2 { private JsValue _e0; }
+    [InlineArray(3)] private struct Args3 { private JsValue _e0; }
+
+    private static readonly string[] UnscopableNames =
+        ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"];
     /// <summary>Array.prototype.push; the interpreter recognizes this delegate for its single-argument fast path.</summary>
     internal static readonly NativeFn PushFn = static (in NativeArgs a) =>
     {
@@ -80,7 +85,7 @@ internal static class ArrayBuiltins
             if (mapping && !mapFn.IsFunction) throw JsErrors.TypeError(realm, "Array.from: when provided, the second argument must be a function");
             if (a.This.IsObject && !ReferenceEquals(a.This.Ref, realm.ArrayConstructor) && Operations.IsConstructor(a.This))
                 return FromWithConstructor(realm, a.This, items, mapFn, thisArg);
-            var args = new JsValue[2];
+            Args2 args = default;
             if (items.IsNullOrUndefined) throw JsErrors.TypeError(realm, $"{items} is not iterable");
             var usingIterator = Operations.GetV(realm, items, JsSymbol.Iterator);
             JsClosure? fast = null;
@@ -228,8 +233,17 @@ internal static class ArrayBuiltins
             long k = Operations.RelativeIndex(realm, a[0], len, 0);
             long end = Operations.RelativeIndex(realm, a[1], len, len);
             long count = Math.Max(end - k, 0);
-            var resObj = ArraySpeciesCreate(realm, o, count, out bool intrinsic);
             if (o is JsArray qa) qa.LeaveQueueMode();
+            // pristine intrinsic dense array: allocate exact backing store and copy directly without MarkHoles
+            if (o is JsArray fastArr && fastArr.Dense && end <= fastArr.Items.Length && !JsArray.ProtoChainMayHaveIndices(fastArr.Proto) && realm.IsArraySpeciesPristine(fastArr))
+            {
+                if (count == 0) return JsValue.FromObject(realm.NewArray());
+                var dst = new JsValue[count];
+                Array.Copy(fastArr.Items, k, dst, 0, count);
+                realm.Vm.Tick((int)Math.Min(count / 64, 1000));
+                return JsValue.FromObject(JsArray.TakingItems(realm, dst));
+            }
+            var resObj = ArraySpeciesCreate(realm, o, count, out bool intrinsic);
             // a fresh array nobody has seen: one copy into the store it already has; a hole stays a hole
             if (intrinsic && resObj is JsArray res && o is JsArray arr && arr.Dense && end <= arr.Items.Length && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
             {
@@ -524,8 +538,7 @@ internal static class ArrayBuiltins
             // the arguments ran user code); one exactly sized store instead of growing element by element
             if (end > k && o is JsArray fa && fa.Dense && end <= fa.Length && end <= realm.MaxArrayLength && fa.Extensible && !JsArray.ProtoChainMayHaveIndices(fa.Proto))
             {
-                fa.EnsureCapacity((uint)end);
-                fa.Items.AsSpan((int)k, (int)(end - k)).Fill(a[0]);
+                fa.FillDense((int)k, (int)(end - k), a[0]);
                 realm.Vm.Tick((int)Math.Min((end - k) / 64, 1000));
                 return JsValue.FromObject(o);
             }
@@ -649,7 +662,7 @@ internal static class ArrayBuiltins
             double depth = 1;
             if (!a[0].IsUndefined) { depth = Operations.ToIntegerOrInfinity(realm, a[0]); if (depth < 0) depth = 0; }
             var sink = new ResultSink(realm, ArraySpeciesCreate(realm, o, 0, out bool intrinsic), intrinsic, len);
-            Flatten(realm, sink, o, len, depth, JsValue.Undefined, JsValue.Undefined);
+            Flatten(realm, ref sink, o, len, depth, JsValue.Undefined, JsValue.Undefined);
             return JsValue.FromObject(sink.Finish());
         });
         r.Method(proto, "flatMap", 1, static (in NativeArgs a) =>
@@ -659,7 +672,7 @@ internal static class ArrayBuiltins
             long len = Operations.LengthOfArrayLike(realm, o);
             if (!a[0].IsFunction) throw JsErrors.TypeError(realm, "flatMap mapper function is not callable");
             var sink = new ResultSink(realm, ArraySpeciesCreate(realm, o, 0, out bool intrinsic), intrinsic, len);
-            Flatten(realm, sink, o, len, 1, a[0], a[1]);
+            Flatten(realm, ref sink, o, len, 1, a[0], a[1]);
             return JsValue.FromObject(sink.Finish());
         });
         r.Method(proto, "keys", 0, static (in NativeArgs a) => JsValue.FromObject(new JsArrayIterator(a.Realm, Operations.ToObject(a.Realm, a.This), 0)));
@@ -668,7 +681,7 @@ internal static class ArrayBuiltins
         r.ArrayProtoValues = values;
         proto.AddOwnProperty(JsSymbol.Iterator, JsValue.FromObject(values), PropFlags.Hidden);
         var unscopables = new JsObject(r, (JsObject?)null);
-        foreach (var n in new[] { "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values" })
+        foreach (var n in UnscopableNames)
             unscopables.FastAdd(n, JsValue.True);
         proto.AddOwnProperty(JsSymbol.Unscopables, JsValue.FromObject(unscopables), PropFlags.Configurable);
     }
@@ -711,7 +724,7 @@ internal static class ArrayBuiltins
     /// they are, with nothing copied (see <see cref="JsArray.PageSize"/>). A species-created result (user code may hold
     /// it) is appended to as elements are produced.
     /// </summary>
-    private sealed class ResultSink
+    private struct ResultSink
     {
         private readonly Realm _realm;
         private readonly JsObject _target;
@@ -840,7 +853,7 @@ internal static class ArrayBuiltins
     private static JsValue FromWithConstructor(Realm realm, JsValue c, JsValue items, JsValue mapFn, JsValue thisArg)
     {
         bool mapping = !mapFn.IsUndefined;
-        var args = new JsValue[2];
+        Args2 args = default;
         var usingIterator = Operations.GetV(realm, items, JsSymbol.Iterator);
         if (!usingIterator.IsNullOrUndefined)
         {
@@ -975,14 +988,25 @@ internal static class ArrayBuiltins
         if (!cb.IsFunction) throw JsErrors.TypeError(realm, $"{JsErrors.Describe(cb)} is not a function");
         var fn = (JsFunctionObject)cb.Ref!;
         var thisArg = a[1];
-        JsObject? result = kind == 1 ? ArraySpeciesCreate(realm, o, len) : null;
-        ResultSink? sink = null;
+        JsObject? result = null;
+        bool mapFast = false;
+        if (kind == 1)
+        {
+            if (o is JsArray ma && len <= (1 << 16) && realm.IsArraySpeciesPristine(ma))
+            {
+                var items = len == 0 ? Array.Empty<JsValue>() : new JsValue[len];
+                result = JsArray.TakingItems(realm, items);
+                mapFast = true;
+            }
+            else result = ArraySpeciesCreate(realm, o, len);
+        }
+        ResultSink sink = default;
         if (kind == 2) { result = ArraySpeciesCreate(realm, o, 0, out bool intrinsic); sink = new ResultSink(realm, result, intrinsic, len); }
         var self = JsValue.FromObject(o);
         var vm = realm.Vm;
         vm.TryPrepareFastCalls(cb, out var fast);
-        var args = fast == null ? new JsValue[3] : null;
-        if (args != null) args[2] = self;
+        Args3 args = default;
+        if (fast == null) args[2] = self;
         for (long i = 0; i < len; i++)
         {
             vm.Tick();
@@ -991,7 +1015,11 @@ internal static class ArrayBuiltins
             else
             {
                 var key = Key(i);
-                if (!o.HasProperty(key)) continue;
+                if (!o.HasProperty(key))
+                {
+                    if (mapFast) Unsafe.AsRef(in Unsafe.As<JsArray>(result!).Items[i].Bits) = JsValue.EmptyBits;
+                    continue;
+                }
                 v = o.Get(key);
             }
             JsValue r;
@@ -999,7 +1027,7 @@ internal static class ArrayBuiltins
             if (fast != null) r = vm.CallCallback(fast, thisArg, v, iv, self, self, 3);
             else
             {
-                args![0] = v;
+                args[0] = v;
                 args[1] = iv;
                 r = fn.Call(thisArg, args);
             }
@@ -1009,7 +1037,7 @@ internal static class ArrayBuiltins
                     if (result is JsArray ra && ra.Dense && i < ra.Items.Length && i < ra.Length) ra.Items[i] = r;
                     else result!.CreateDataPropertyOrThrow(Key(i), r);
                     break;
-                case 2: if (Operations.ToBoolean(r)) sink!.Append(v); break;
+                case 2: if (Operations.ToBoolean(r)) sink.Append(v); break;
                 case 3: if (Operations.ToBoolean(r)) return JsValue.True; break;
                 case 4: if (!Operations.ToBoolean(r)) return JsValue.False; break;
             }
@@ -1017,7 +1045,7 @@ internal static class ArrayBuiltins
         return kind switch
         {
             1 => JsValue.FromObject(result!),
-            2 => JsValue.FromObject(sink!.Finish()),
+            2 => JsValue.FromObject(sink.Finish()),
             3 => JsValue.False,
             4 => JsValue.True,
             _ => JsValue.Undefined,
@@ -1034,8 +1062,8 @@ internal static class ArrayBuiltins
         var self = JsValue.FromObject(o);
         var vm = realm.Vm;
         vm.TryPrepareFastCalls(cb, out var fast);
-        var args = fast == null ? new JsValue[3] : null;
-        if (args != null) args[2] = self;
+        Args3 args = default;
+        if (fast == null) args[2] = self;
         var thisArg = a[1];
         for (long n = 0; n < len; n++)
         {
@@ -1046,7 +1074,7 @@ internal static class ArrayBuiltins
             if (fast != null) r = vm.CallCallback(fast, thisArg, v, iv, self, self, 3);
             else
             {
-                args![0] = v;
+                args[0] = v;
                 args[1] = iv;
                 r = vm.Call(cb, thisArg, args);
             }
@@ -1381,17 +1409,18 @@ internal static class ArrayBuiltins
     }
 
     /// <summary>FlattenIntoArray (23.1.3.13.1).</summary>
-    private static void Flatten(Realm realm, ResultSink sink, JsObject source, long len, double depth, JsValue mapper, JsValue thisArg)
+    private static void Flatten(Realm realm, ref ResultSink sink, JsObject source, long len, double depth, JsValue mapper, JsValue thisArg)
     {
         var vm = realm.Vm;
-        JsValue[]? args = null;
+        Args3 args = default;
+        bool hasSlowMapper = false;
         JsClosure? fast = null;
         if (!mapper.IsUndefined)
         {
             vm.TryPrepareFastCalls(mapper, out fast);
             if (fast == null)
             {
-                args = new JsValue[3];
+                hasSlowMapper = true;
                 args[2] = JsValue.FromObject(source);
             }
         }
@@ -1413,7 +1442,7 @@ internal static class ArrayBuiltins
                 var self = JsValue.FromObject(source);
                 v = vm.CallCallback(fast, thisArg, v, iv, self, self, 3);
             }
-            else if (args != null)
+            else if (hasSlowMapper)
             {
                 args[0] = v; args[1] = new JsValue((double)i);
                 v = vm.Call(mapper, thisArg, args);
@@ -1423,7 +1452,7 @@ internal static class ArrayBuiltins
                 var inner = v.AsObjectUnchecked;
                 long innerLen = Operations.LengthOfArrayLike(realm, inner);
                 realm.Vm.EnterNative();
-                try { Flatten(realm, sink, inner, innerLen, depth - 1, JsValue.Undefined, JsValue.Undefined); }
+                try { Flatten(realm, ref sink, inner, innerLen, depth - 1, JsValue.Undefined, JsValue.Undefined); }
                 finally { realm.Vm.ExitNative(); }
             }
             else

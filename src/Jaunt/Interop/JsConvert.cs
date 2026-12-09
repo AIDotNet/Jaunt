@@ -76,7 +76,7 @@ internal static class JsConvert<T>
         // another realm of the same engine (ShadowRealm, CreateRealm) is fine; another engine is not
         if (v.IsObject && !ReferenceEquals(((JsObject)v.Ref!).Realm.Vm, realm.Vm))
             throw JsErrors.TypeError(realm, "Host function returned a value owned by another engine");
-        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!realm.SymbolRegistry.TryGetValue(key, out var own) || !ReferenceEquals(own, sym)))
+        if (v.Ref is JsSymbol { RegistryKey: { } key } sym && (!realm.TryGetRegisteredSymbol(key, out var own) || !ReferenceEquals(own, sym)))
             throw JsErrors.TypeError(realm, "Host function returned a registered symbol of another engine");
         return v;
     }

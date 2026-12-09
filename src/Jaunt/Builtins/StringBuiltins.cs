@@ -163,12 +163,12 @@ internal static class StringBuiltins
         r.Method(proto, "toLocaleUpperCase", 0, static (in NativeArgs a) =>
         {
             var s = Str(a);
-            return new JsValue(a.Realm.Charged(a.Realm.Intl == null ? CaseMapping.ToUpper(s) : IntlCollator.TransformCase(a.Realm, s, a[0], upper: true)));
+            return new JsValue(a.Realm.Charged(!FeatureSwitches.IntlEnabled || a.Realm.Intl == null ? CaseMapping.ToUpper(s) : IntlCollator.TransformCase(a.Realm, s, a[0], upper: true)));
         });
         r.Method(proto, "toLocaleLowerCase", 0, static (in NativeArgs a) =>
         {
             var s = Str(a);
-            return new JsValue(a.Realm.Charged(a.Realm.Intl == null ? CaseMapping.ToLower(s) : IntlCollator.TransformCase(a.Realm, s, a[0], upper: false)));
+            return new JsValue(a.Realm.Charged(!FeatureSwitches.IntlEnabled || a.Realm.Intl == null ? CaseMapping.ToLower(s) : IntlCollator.TransformCase(a.Realm, s, a[0], upper: false)));
         });
         r.Method(proto, "trim", 0, static (in NativeArgs a) => new JsValue(NumberFormatting.TrimJs(Str(a))));
         r.Method(proto, "trimStart", 0, static (in NativeArgs a) => new JsValue(NumberFormatting.TrimStartJs(Str(a))));
@@ -262,7 +262,7 @@ internal static class StringBuiltins
         {
             var s = Str(a);
             var t = Operations.ToString(a.Realm, a[0]);
-            if (a.Realm.Intl != null) return new JsValue(IntlCollator.LocaleCompare(a.Realm, s, t, a[1], a[2]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return new JsValue(IntlCollator.LocaleCompare(a.Realm, s, t, a[1], a[2]));
             // canonically equivalent strings must compare equal (§22.1.3.12): compare NFC forms
             s = TryNormalizeNfc(s);
             t = TryNormalizeNfc(t);

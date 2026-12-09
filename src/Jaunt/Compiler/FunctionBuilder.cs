@@ -14,13 +14,14 @@ internal sealed class FunctionBuilder
     public readonly List<object> Objects = new();
     public readonly List<FunctionTemplate> Functions = new();
     public readonly List<HandlerEntry> Handlers = new();
-    public readonly List<PositionEntry> Positions = new();
+    private readonly List<byte> _positions = new();
     private readonly List<int> _labelPos = new();
     private readonly List<(int at, int label)> _patches = new();
     public int NextReg;
     public int MaxReg;
     public int IcCount;
     private int _lastLine = -1, _lastCol = -1;
+    private int _lastPosPc, _lastPosLine, _lastPosCol;
 
     public int Pc => Code.Count;
 
@@ -45,11 +46,12 @@ internal sealed class FunctionBuilder
         Objects.Clear();
         Functions.Clear();
         Handlers.Clear();
-        Positions.Clear();
+        _positions.Clear();
         _labelPos.Clear();
         _patches.Clear();
         NextReg = MaxReg = IcCount = 0;
         _lastLine = _lastCol = -1;
+        _lastPosPc = _lastPosLine = _lastPosCol = 0;
         var pool = t_pool ??= new Stack<FunctionBuilder>();
         if (pool.Count < 64) pool.Push(this);
     }
@@ -150,8 +152,22 @@ internal sealed class FunctionBuilder
         if (loc.Line == _lastLine && loc.Column == _lastCol) return;
         _lastLine = loc.Line;
         _lastCol = loc.Column;
-        Positions.Add(new PositionEntry { Pc = Code.Count, Line = loc.Line, Column = loc.Column + 1 });
+        int pc = Code.Count, line = loc.Line, col = loc.Column + 1;
+        WriteVarUInt(_positions, (uint)(pc - _lastPosPc));
+        WriteVarInt(_positions, line - _lastPosLine);
+        WriteVarInt(_positions, col - _lastPosCol);
+        _lastPosPc = pc;
+        _lastPosLine = line;
+        _lastPosCol = col;
     }
+
+    private static void WriteVarUInt(List<byte> buf, uint v)
+    {
+        while (v >= 0x80) { buf.Add((byte)(v | 0x80)); v >>= 7; }
+        buf.Add((byte)v);
+    }
+
+    private static void WriteVarInt(List<byte> buf, int v) => WriteVarUInt(buf, (uint)((v << 1) ^ (v >> 31)));
 
     public int LabelPosition(int label) => _labelPos[label];
 
@@ -164,11 +180,11 @@ internal sealed class FunctionBuilder
             Code[at] = pos;
         }
         t.Code = Code.ToArray();
-        t.Constants = _constants.ToArray();
-        t.Objects = Objects.ToArray();
-        t.Functions = Functions.ToArray();
-        t.Handlers = Handlers.ToArray();
-        t.Positions = Positions.ToArray();
+        t.Constants = _constants.Count == 0 ? Array.Empty<JsValue>() : _constants.ToArray();
+        t.Objects = Objects.Count == 0 ? Array.Empty<object>() : Objects.ToArray();
+        t.Functions = Functions.Count == 0 ? Array.Empty<FunctionTemplate>() : Functions.ToArray();
+        t.Handlers = Handlers.Count == 0 ? Array.Empty<HandlerEntry>() : Handlers.ToArray();
+        t.Positions = _positions.Count == 0 ? Array.Empty<byte>() : _positions.ToArray();
         t.RegisterCount = Math.Max(MaxReg, 1);
         if (t.InitUndefEnd < 0) t.InitUndefEnd = t.RegisterCount;   // no separate storage laid out: every register starts as undefined
         t.IcCount = IcCount;

@@ -44,7 +44,7 @@ internal enum Op : int
     SwitchInt,
     Ret, RetUndef,
     Throw, ThrowTypeError, ThrowRefError,
-    Call, CallMethod, CallSpread, New, NewSpread, SuperCall, SuperCallSpread, SuperBind,
+    Call, CallMethod, CallSpread, CallSpread1, CallSpread2, New, NewSpread, SuperCall, SuperCallSpread, SuperBind,
     /// <summary>Calls in tail position (strict code): replace the current frame when the callee is a plain closure.</summary>
     TailCall, TailCallMethod, TailCallSpread, TailCallEval,
     Closure, ClassCreate, SetHomeObject, InitFields, SetFieldInit,
@@ -163,7 +163,7 @@ internal static class OpInfo
         S(Op.Throw, R); S(Op.ThrowTypeError, K); S(Op.ThrowRefError, K);
         S(Op.Call, R, R, O, R, N); S(Op.TailCall, R, R, O, R, N);
         S(Op.CallMethod, R, R, K, C, R, N); S(Op.TailCallMethod, R, R, K, C, R, N);
-        S(Op.CallSpread, R, R, O, R); S(Op.TailCallSpread, R, R, O, R);
+        S(Op.CallSpread, R, R, O, R); S(Op.CallSpread1, R, R, O, R); S(Op.CallSpread2, R, R, O, R, R); S(Op.TailCallSpread, R, R, O, R);
         S(Op.New, R, R, R, N);
         S(Op.NewSpread, R, R, R);
         S(Op.SuperCall, R, R, N);
@@ -261,13 +261,6 @@ internal struct HandlerEntry
     public int EnvDepth;
 }
 
-internal struct PositionEntry
-{
-    public int Pc;
-    public int Line;
-    public int Column;
-}
-
 /// <summary>Realm-independent template object description for tagged template sites.</summary>
 internal sealed class TemplateSite
 {
@@ -293,7 +286,8 @@ internal sealed class FunctionTemplate
     public object[] Objects = Array.Empty<object>();
     public FunctionTemplate[] Functions = Array.Empty<FunctionTemplate>();
     public HandlerEntry[] Handlers = Array.Empty<HandlerEntry>();
-    public PositionEntry[] Positions = Array.Empty<PositionEntry>();
+    /// <summary>VLQ delta-encoded (deltaPc, zigzag(deltaLine), zigzag(deltaCol)) source positions (~70% smaller than struct array).</summary>
+    public byte[] Positions = Array.Empty<byte>();
     public FunctionFlags Flags;
     public int IcCount;
     public int SourceStart;
@@ -312,16 +306,51 @@ internal sealed class FunctionTemplate
 
     public (int line, int column) GetPosition(int pc)
     {
-        var p = Positions;
-        int lo = 0, hi = p.Length - 1, best = -1;
-        while (lo <= hi)
+        var data = Positions;
+        if (data.Length == 0) return (0, 0);
+        int i = 0, curPc = 0, curLine = 0, curCol = 0;
+        int bestLine = 0, bestCol = 0;
+        bool hasBest = false;
+        while (i < data.Length)
         {
-            int mid = (lo + hi) >> 1;
-            if (p[mid].Pc <= pc) { best = mid; lo = mid + 1; }
-            else hi = mid - 1;
+            curPc += (int)ReadVarUInt(data, ref i);
+            curLine += ReadVarInt(data, ref i);
+            curCol += ReadVarInt(data, ref i);
+            if (!hasBest)
+            {
+                bestLine = curLine;
+                bestCol = curCol;
+                if (curPc <= pc) hasBest = true;
+                else return (bestLine, bestCol);
+            }
+            else if (curPc <= pc)
+            {
+                bestLine = curLine;
+                bestCol = curCol;
+            }
+            else break;
         }
-        if (best < 0) return p.Length > 0 ? (p[0].Line, p[0].Column) : (0, 0);
-        return (p[best].Line, p[best].Column);
+        return (bestLine, bestCol);
+    }
+
+    private static uint ReadVarUInt(byte[] data, ref int i)
+    {
+        uint v = 0;
+        int shift = 0;
+        while (i < data.Length)
+        {
+            byte b = data[i++];
+            v |= (uint)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) break;
+            shift += 7;
+        }
+        return v;
+    }
+
+    private static int ReadVarInt(byte[] data, ref int i)
+    {
+        uint u = ReadVarUInt(data, ref i);
+        return (int)(u >> 1) ^ -(int)(u & 1);
     }
 
     public string Disassemble()

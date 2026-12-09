@@ -119,6 +119,10 @@ public readonly struct JsValue : IEquatable<JsValue>
         Bits = bits;
     }
 
+    /// <summary>Internal register pair (e.g. pristine array/string iterator: object reference + index in Bits); never escapes to JS.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static JsValue InternalPair(object reference, ulong bits) => new(reference, bits);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal JsValue(JsTag tag, double num, object? reference)
     {

@@ -547,7 +547,7 @@ public sealed partial class JsEngine
         if (p.State == PromiseState.Rejected)
         {
             p.IsHandled = true;
-            Realm.UnhandledRejections.Remove(p);
+            Realm.UnhandledRejections?.Remove(p);
             throw new JsThrowException(p.Result);
         }
         return p.Result;

@@ -1183,6 +1183,13 @@ internal sealed partial class CodeGen
         return start;
     }
 
+    /// <summary>True when evaluating a second spread operand cannot throw, mutate state, or observe iteration of the first.</summary>
+    private bool IsSideEffectFreeSpreadArg(Expression e) => e switch
+    {
+        Identifier id => ResolvedRef.TryGet(id, out var r) && !r.Dynamic && !r.NeedsTdzCheck && r.Binding != null,
+        _ => false,
+    };
+
     private int SpreadArguments(in NodeList<Expression> args)
     {
         int arr = Temp();
@@ -1338,9 +1345,27 @@ internal sealed partial class CodeGen
         }
         if (spread)
         {
-            int arr = SpreadArguments(call.Arguments);
-            _fb.Position(call);
-            _fb.Emit(tail ? Op.TailCallSpread : Op.CallSpread, d, fn, thisR, arr);
+            if (!tail && call.Arguments.Count == 1 && call.Arguments[0] is SpreadElement sp1)
+            {
+                int src = Expr(sp1.Argument);
+                _fb.Position(call);
+                _fb.Emit(Op.CallSpread1, d, fn, thisR, src);
+            }
+            else if (!tail && call.Arguments.Count == 2 && call.Arguments[0] is SpreadElement spA && call.Arguments[1] is SpreadElement spB && IsSideEffectFreeSpreadArg(spB.Argument))
+            {
+                int srcA = Temp();
+                Expr(spA.Argument, srcA);
+                int srcB = Temp();
+                Expr(spB.Argument, srcB);
+                _fb.Position(call);
+                _fb.Emit(Op.CallSpread2, d, fn, thisR, srcA, srcB);
+            }
+            else
+            {
+                int arr = SpreadArguments(call.Arguments);
+                _fb.Position(call);
+                _fb.Emit(tail ? Op.TailCallSpread : Op.CallSpread, d, fn, thisR, arr);
+            }
         }
         else
         {

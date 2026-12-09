@@ -80,11 +80,10 @@ internal sealed class OrderedTable
         uint h;
         if (v.IsNumber)
         {
-            double d = v.Num;
-            if (d == 0) return 0;
-            if (double.IsNaN(d)) return 1;
-            long bits = BitConverter.DoubleToInt64Bits(d);
-            h = (uint)bits ^ (uint)(bits >> 32);
+            ulong raw = v.Bits ^ JsValue.NumberXor;
+            if ((raw & 0x7FFF_FFFF_FFFF_FFFFUL) == 0) return 0; // +0 and -0
+            if ((raw << 1) > 0xFFE0_0000_0000_0000UL) return 1; // NaN
+            h = (uint)raw ^ (uint)(raw >> 32);
         }
         else if (v.IsString) return v.AsStringUnchecked.GetHashCode() & 0x7FFFFFFF;   // Marvin: already well mixed
         else if (v.IsObject) h = (uint)Unsafe.As<JsObject>(v.Ref!).IdentityHash;
@@ -102,7 +101,12 @@ internal sealed class OrderedTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool KeyEquals(in JsValue a, in JsValue b)
     {
-        if (a.IsNumber) return b.IsNumber && (a.Num == b.Num || (double.IsNaN(a.Num) && double.IsNaN(b.Num)));
+        if (a.IsNumber)
+        {
+            if (!b.IsNumber) return false;
+            if (a.Bits == b.Bits) return true; // identical IEEE754 bits (covers all finite numbers & canonical NaN)
+            return a.Num == b.Num || (double.IsNaN(a.Num) && double.IsNaN(b.Num));
+        }
         if (a.IsString) return b.IsString && a.StringLength == b.StringLength && string.Equals(a.AsStringUnchecked, b.AsStringUnchecked);
         if (a.IsObject) return ReferenceEquals(a.Ref, b.Ref);
         return Operations.SameValueZero(a, b);

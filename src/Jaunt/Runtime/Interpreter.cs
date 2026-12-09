@@ -149,7 +149,7 @@ internal sealed partial class Vm
                             }
                             else if (ic.Kind == IcKind.GlobalCell)
                             {
-                                var v = Unsafe.As<GlobalCell>(ic.Cell!).Value;
+                                var v = Unsafe.As<GlobalCell>(ic.Target!).Value;
                                 if (v.IsNotEmpty) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), v); ip = ref Unsafe.Add(ref ip, 4); continue; }
                             }
                             f.Pc = PcAt(ref code0, ref ip) + 1;
@@ -189,14 +189,14 @@ internal sealed partial class Vm
                                     }
                                     else if (ic.Kind == IcKind.ProtoData && ic.Epoch == ProtoEpoch)
                                     {
-                                        var v = ic.Holder!.Slots[ic.Slot];
+                                        var v = Unsafe.As<JsObject>(ic.Target!).Slots[ic.Slot];
                                         if (v.IsNotEmpty) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), v); ip = ref Unsafe.Add(ref ip, 5); continue; }
                                     }
                                     else if (ic.Kind == IcKind.ProtoGetter && ic.Epoch == ProtoEpoch)
                                     {
                                         // accessor on the prototype chain (typed array length, Map size, class getters)
                                         // an accessor slot carries the Accessor as an Empty-tagged reference
-                                        if (ic.Holder!.Slots[ic.Slot].Ref is Accessor acc)
+                                        if (Unsafe.As<JsObject>(ic.Target!).Slots[ic.Slot].Ref is Accessor acc)
                                         {
                                             var gf = GetterOp(f, PcAt(ref code0, ref ip), acc, ov);
                                             if (gf != null) { f = gf; goto Reload; }
@@ -237,10 +237,14 @@ internal sealed partial class Vm
                                     ip = ref Unsafe.Add(ref ip, 5);
                                     continue;
                                 }
-                                if (ic.Kind == IcKind.StringProtoData && ic.Epoch == ProtoEpoch && ReferenceEquals(ic.Holder!.Shape, ic.Shape))
+                                if (ic.Kind == IcKind.StringProtoData && ic.Epoch == ProtoEpoch)
                                 {
-                                    var v = ic.Holder.Slots[ic.Slot];
-                                    if (v.IsNotEmpty) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), v); ip = ref Unsafe.Add(ref ip, 5); continue; }
+                                    var holder = Unsafe.As<JsObject>(ic.Target!);
+                                    if (ReferenceEquals(holder.Shape, ic.Shape))
+                                    {
+                                        var v = holder.Slots[ic.Slot];
+                                        if (v.IsNotEmpty) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), v); ip = ref Unsafe.Add(ref ip, 5); continue; }
+                                    }
                                 }
                             }
                             f.Pc = PcAt(ref code0, ref ip) + 1;
@@ -264,7 +268,7 @@ internal sealed partial class Vm
                                         int slot = ic.Slot;
                                         if (slot >= obj.Slots.Length) GrowSlots(obj, slot);
                                         JsValue.Store(ref obj.Slots[slot], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
-                                        obj.Shape = ic.NewShape!;
+                                        obj.Shape = Unsafe.As<Shape>(ic.Target!);
                                         Realm.ChargeProperty();
                                         ip = ref Unsafe.Add(ref ip, 5);
                                         continue;
@@ -305,7 +309,7 @@ internal sealed partial class Vm
                                 if (ic.Kind == IcKind.KeyedOwnData)
                                 {
                                     var obj = Unsafe.As<JsObject>(ov.Ref!);
-                                    if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Cell == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Cell, kv.Ref)))
+                                    if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Target == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Target, kv.Ref)))
                                     {
                                         var v = obj.Slots[ic.Slot];
                                         if (v.IsNotEmpty) { JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), v); ip = ref Unsafe.Add(ref ip, 5); continue; }
@@ -366,7 +370,7 @@ internal sealed partial class Vm
                                 if (ic.Kind == IcKind.KeyedOwnData)
                                 {
                                     var obj = Unsafe.As<JsObject>(ov.Ref!);
-                                    if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Cell == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Cell, kv.Ref)))
+                                    if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Target == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Target, kv.Ref)))
                                     {
                                         JsValue.Store(ref obj.Slots[ic.Slot], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
                                         ip = ref Unsafe.Add(ref ip, 5);
@@ -430,7 +434,7 @@ internal sealed partial class Vm
                                     if (ic.Kind == IcKind.KeyedOwnData)
                                     {
                                         var obj = Unsafe.As<JsObject>(ov.Ref!);
-                                        if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Cell == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Cell, kv.Ref)))
+                                        if (ReferenceEquals(obj.Shape, ic.Shape) && (kv.IsNumber ? ic.Target == null && kv.Num == ic.Epoch : ReferenceEquals(ic.Target, kv.Ref)))
                                         {
                                             JsValue.Store(ref obj.Slots[ic.Slot], value);
                                             stored = true;
@@ -1024,13 +1028,17 @@ internal sealed partial class Vm
                                 if (ReferenceEquals(obj.Shape, ic.Shape))
                                 {
                                     if (ic.Kind == IcKind.OwnData) { fv = obj.Slots[ic.Slot]; hit = fv.IsNotEmpty; }
-                                    else if (ic.Kind == IcKind.ProtoData && ic.Epoch == ProtoEpoch) { fv = ic.Holder!.Slots[ic.Slot]; hit = fv.IsNotEmpty; }
+                                    else if (ic.Kind == IcKind.ProtoData && ic.Epoch == ProtoEpoch) { fv = Unsafe.As<JsObject>(ic.Target!).Slots[ic.Slot]; hit = fv.IsNotEmpty; }
                                 }
                             }
-                            else if (ov.IsString && ic.Kind == IcKind.StringProtoData && ic.Epoch == ProtoEpoch && ReferenceEquals(ic.Holder!.Shape, ic.Shape))
+                            else if (ov.IsString && ic.Kind == IcKind.StringProtoData && ic.Epoch == ProtoEpoch)
                             {
-                                fv = ic.Holder.Slots[ic.Slot];
-                                hit = fv.IsNotEmpty;
+                                var holder = Unsafe.As<JsObject>(ic.Target!);
+                                if (ReferenceEquals(holder.Shape, ic.Shape))
+                                {
+                                    fv = holder.Slots[ic.Slot];
+                                    hit = fv.IsNotEmpty;
+                                }
                             }
                             if (!hit)
                             {
@@ -1128,6 +1136,28 @@ internal sealed partial class Vm
                         // ---------------------------------------------------------- loops over iterators
                         case Op.IterNext:
                         {
+                            ref var itv = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2));
+                            if (itv.Ref is JsArray arr)
+                            {
+                                ulong idx64 = itv.Bits;
+                                if (idx64 < arr.Length)
+                                {
+                                    uint idx = (uint)idx64;
+                                    if (arr.TryGetDense(idx, out var ev))
+                                    {
+                                        JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), ev);
+                                        Unsafe.AsRef(in itv.Bits) = idx64 + 1;
+                                        ip = ref Unsafe.Add(ref ip, 4);
+                                        continue;
+                                    }
+                                }
+                                else
+                                {
+                                    Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                                    ip = ref Unsafe.Add(ref code0, Unsafe.Add(ref ip, 3));
+                                    continue;
+                                }
+                            }
                             int pc = PcAt(ref code0, ref ip);
                             f.Pc = pc + 1;
                             ip = ref Unsafe.Add(ref code0, IterNextOp(f, pc));
@@ -1594,15 +1624,25 @@ internal sealed partial class Vm
         JsValue thrown;
         if (fv.IsObject && fv.Ref is JsFunctionObject fo)
         {
-            if (fo is not JsClosure)
+            JsValue r;
+            if (fo is JsBuiltin b)
             {
-                // f.call / f.apply / a bound closure: push the target's frame here instead of re-entering the loop
-                var rf = TryPushRedirectedCall(fo, thisIndex, regs, argStart, argc);
-                if (rf != null) { rf.RetIndex = dst; return rf; }
+                if (b.IsRedirected)
+                {
+                    var rf = TryPushRedirectedCall(b, thisIndex, regs, argStart, argc);
+                    if (rf != null) { rf.RetIndex = dst; return rf; }
+                }
+                r = b.Fn(new NativeArgs(b.Realm, thisIndex < 0 ? default : regs[thisIndex], new ReadOnlySpan<JsValue>(regs, argStart, argc), JsValue.Undefined, b));
             }
-            var r = fo is JsBuiltin b
-                ? b.Fn(new NativeArgs(b.Realm, thisIndex < 0 ? default : regs[thisIndex], new ReadOnlySpan<JsValue>(regs, argStart, argc), JsValue.Undefined, b))
-                : fo.Call(thisIndex < 0 ? default : regs[thisIndex], new ReadOnlySpan<JsValue>(regs, argStart, argc));
+            else
+            {
+                if (fo is JsBoundFunction)
+                {
+                    var rf = TryPushRedirectedCall(fo, thisIndex, regs, argStart, argc);
+                    if (rf != null) { rf.RetIndex = dst; return rf; }
+                }
+                r = fo.Call(thisIndex < 0 ? default : regs[thisIndex], new ReadOnlySpan<JsValue>(regs, argStart, argc));
+            }
             if (!r.IsEmpty) { regs[dst] = r; return null; }
             thrown = TakePending();
         }
@@ -1678,7 +1718,36 @@ internal sealed partial class Vm
         int[] code = f.Code;
         JsValue[] regs = f.Regs;
         int bp = f.Base;
-        var rec = Unsafe.As<IteratorRecord>(regs[bp + code[pc + 2]].Ref!);
+        ref var itv = ref regs[bp + code[pc + 2]];
+        if (itv.Ref is JsArray arr)
+        {
+            ulong idx64 = itv.Bits;
+            if (idx64 >= arr.Length) { Unsafe.AsRef(in itv.Bits) = ulong.MaxValue; return code[pc + 3]; }
+            uint idx = (uint)idx64;
+            if (!arr.TryGetElement(idx, out var ev)) ev = arr.GetIndex(idx, JsValue.FromObject(arr));
+            Unsafe.AsRef(in itv.Bits) = idx64 + 1;
+            regs[bp + code[pc + 1]] = ev;
+            return pc + 4;
+        }
+        if (itv.Ref is string s)
+        {
+            ulong idx64 = itv.Bits;
+            if (idx64 >= (ulong)s.Length) { Unsafe.AsRef(in itv.Bits) = ulong.MaxValue; return code[pc + 3]; }
+            int i = (int)idx64;
+            char c = s[i];
+            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                regs[bp + code[pc + 1]] = new JsValue(s.Substring(i, 2));
+                Unsafe.AsRef(in itv.Bits) = (ulong)(i + 2);
+            }
+            else
+            {
+                regs[bp + code[pc + 1]] = new JsValue(Realm.CharString(c));
+                Unsafe.AsRef(in itv.Bits) = (ulong)(i + 1);
+            }
+            return pc + 4;
+        }
+        var rec = Unsafe.As<IteratorRecord>(itv.Ref!);
         if (!rec.Step(out var v)) return code[pc + 3];
         regs[bp + code[pc + 1]] = v;
         return pc + 4;

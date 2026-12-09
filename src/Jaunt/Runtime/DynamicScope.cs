@@ -137,7 +137,7 @@ internal sealed partial class Vm
             {
                 var realm = Realm;
                 realm.EnsureGlobal(name);
-                if (realm.GlobalLex.ContainsKey(name)) return false;
+                if (realm.HasGlobalLex(name)) return false;
                 bool ok = realm.GlobalObject.Delete(new PropertyKey(name));
                 if (ok) realm.GlobalVersion++;
                 return ok;
@@ -182,10 +182,10 @@ internal sealed partial class Vm
             foreach (var n in info.FunctionNames) realm.EnsureGlobal(n);
             foreach (var n in info.VarNames) realm.EnsureGlobal(n);
             foreach (var n in info.VarNames)
-                if (realm.GlobalLex.ContainsKey(n)) throw JsErrors.SyntaxError(realm, $"Identifier '{n}' has already been declared");
+                if (realm.HasGlobalLex(n)) throw JsErrors.SyntaxError(realm, $"Identifier '{n}' has already been declared");
             foreach (var n in info.FunctionNames)
             {
-                if (realm.GlobalLex.ContainsKey(n)) throw JsErrors.SyntaxError(realm, $"Identifier '{n}' has already been declared");
+                if (realm.HasGlobalLex(n)) throw JsErrors.SyntaxError(realm, $"Identifier '{n}' has already been declared");
                 // CanDeclareGlobalFunction
                 if (g.GetOwnProperty(n, out var d))
                 {
@@ -505,7 +505,7 @@ internal sealed partial class Vm
                 {
                     var realm = Realm;
                     realm.EnsureGlobal(name);
-                    unresolvable = !realm.GlobalLex.ContainsKey(name) && !realm.GlobalObject.HasProperty(new PropertyKey(name));
+                    unresolvable = !realm.HasGlobalLex(name) && !realm.GlobalObject.HasProperty(new PropertyKey(name));
                 }
                 regs[bp + code[pc + 1]] = new JsValue(JsTag.Empty, 0, new NameReference(name, kind == NameKind.Slot ? 0 : kind == NameKind.EvalVar ? 1 : kind == NameKind.With ? 2 : 3, holder, slot, unresolvable));
                 return pc + 3;

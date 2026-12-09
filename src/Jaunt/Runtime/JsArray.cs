@@ -420,13 +420,50 @@ internal sealed class JsArray : JsObject
         if (needed <= (uint)Items.Length) return;
         LeaveQueueMode();
         if (needed <= (uint)Items.Length) return;
-        long newCap = Math.Max(Math.Max(8, (long)Items.Length * 2), needed);
+        long newCap = Math.Max(Math.Max(4, (long)Items.Length * 2), needed);
         if (newCap > Realm.MaxArrayLength) newCap = Math.Max(needed, Realm.MaxArrayLength);
         Realm.ChargeBytes((newCap - Items.Length) * 24L);
         var n = new JsValue[newCap];
         Items.AsSpan().CopyTo(n);
         MarkHoles(n, Items.Length);
         Items = n;
+    }
+
+    /// <summary>
+    /// Fills <c>[start, start + count)</c> on a verified dense array with an exact-sized backing store when growing,
+    /// avoiding doubling overshoot, hole-marking over the filled range, and per-element GC write barriers for primitives.
+    /// </summary>
+    internal void FillDense(int start, int count, JsValue value)
+    {
+        int end = start + count;
+        LeaveQueueMode();
+        var items = Items;
+        if (end > items.Length)
+        {
+            Realm.ChargeBytes((end - items.Length) * 24L);
+            var n = new JsValue[end];
+            int keep = Math.Min(items.Length, start);
+            if (keep > 0) Array.Copy(items, n, keep);
+            if (items.Length < start)
+            {
+                for (int i = items.Length; i < start; i++) Unsafe.AsRef(in n[i].Bits) = JsValue.EmptyBits;
+            }
+            if (value.Ref == null)
+            {
+                ulong bits = value.Bits;
+                if (bits != 0)
+                {
+                    for (int i = start; i < end; i++) Unsafe.AsRef(in n[i].Bits) = bits;
+                }
+            }
+            else
+            {
+                n.AsSpan(start, count).Fill(value);
+            }
+            Items = n;
+            return;
+        }
+        items.AsSpan(start, count).Fill(value);
     }
 
     /// <summary>
@@ -474,10 +511,31 @@ internal sealed class JsArray : JsObject
         // reserve: elements the caller will append right after (an array literal's trailing elements), so the
         // append does not grow an exactly sized backing store a second time
         ulong want = (ulong)start + n + reserve;
-        if (want > (uint)Items.Length) ReserveExactly((uint)Math.Min(want, uint.MaxValue - 1));
+        if (want > (uint)Items.Length)
+        {
+            uint cap = (uint)Math.Min(want, uint.MaxValue - 1);
+            if (cap <= Realm.MaxArrayLength)
+            {
+                Realm.ChargeBytes((cap - Items.Length) * 24L);
+                var grown = new JsValue[cap];
+                if (start > 0) Array.Copy(Items, grown, Math.Min(start, (uint)Items.Length));
+                if (start > (uint)Items.Length) MarkHoles(grown, Items.Length, (int)start);
+                Array.Copy(items, 0, grown, start, n);
+                if (start + n < cap) MarkHoles(grown, (int)(start + n));
+                Items = grown;
+                Length = start + n;
+                return true;
+            }
+            EnsureCapacity(cap);
+        }
         Array.Copy(items, 0, Items, start, n);
         Length = start + n;
         return true;
+    }
+
+    private static void MarkHoles(JsValue[] items, int start, int end)
+    {
+        for (int i = start; i < end; i++) Unsafe.AsRef(in items[i].Bits) = JsValue.EmptyBits;
     }
 
     internal void PushHole()

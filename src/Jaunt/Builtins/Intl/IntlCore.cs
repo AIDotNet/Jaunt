@@ -16,8 +16,8 @@ internal sealed partial class IntlProtos
 internal sealed partial class Realm
 {
     private IntlProtos? _intl;
-    /// <summary>Intl intrinsics (null when ICU is unavailable).</summary>
-    public IntlProtos? Intl => _intl ?? (Icu.Available ? Ensure(IntrinsicGroup.Intl)._intl : null);
+    /// <summary>Intl intrinsics (null when disabled or ICU is unavailable).</summary>
+    public IntlProtos? Intl => FeatureSwitches.IntlEnabled ? (_intl ?? (Icu.Available ? Ensure(IntrinsicGroup.Intl)._intl : null)) : null;
     internal void SetIntl(IntlProtos p) => _intl = p;
     /// <summary>The default locale of the host (DefaultLocale, ECMA-402 6.2.4).</summary>
     public string DefaultLocale = "en-US";

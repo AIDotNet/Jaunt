@@ -213,7 +213,7 @@ internal static partial class TemporalBuiltins
         r.Method(proto, "toLocaleString", 0, static (in NativeArgs a) =>
         {
             var z = This<JsZonedDateTime>(a, "Temporal.ZonedDateTime.prototype.toLocaleString");
-            if (a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, z, a[0], a[1]));
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null) return Str(IntlDateTimeFormat.FormatTemporalToLocaleString(a.Realm, z, a[0], a[1]));
             return Str(ZonedToString(a.Realm, z, -1, "auto", "auto", "auto", 1, TUnit.Nanosecond, RoundingMode.Trunc));
         });
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => ValueOf(a));

@@ -110,6 +110,18 @@ internal sealed partial class Vm
     /// <summary>Prototype-mutation epoch shared by all realms of this Vm (see <see cref="Realm.ProtoEpoch"/>).</summary>
     public int ProtoEpoch;
     private readonly Realm _homeRealm;
+    private Dictionary<string, JsSymbol>? _symbolRegistry;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetRegisteredSymbol(string key, out JsSymbol symbol)
+    {
+        var reg = _symbolRegistry;
+        if (reg != null) return reg.TryGetValue(key, out symbol!);
+        symbol = null!;
+        return false;
+    }
+
+    internal Dictionary<string, JsSymbol> EnsureSymbolRegistry() => _symbolRegistry ??= new Dictionary<string, JsSymbol>(StringComparer.Ordinal);
     private readonly List<JsValue[]> _chunks = new();
     /// <summary><c>_chunks[_chunkIndex]</c>, kept at hand so a call does not go through the list.</summary>
     private JsValue[] _chunk = Array.Empty<JsValue>();
@@ -491,8 +503,12 @@ internal sealed partial class Vm
     /// </summary>
     private static JsValue[] NewChunk(int size)
     {
+        // Every JsValue[] has byte size 24 + 16*n ≡ 8 (mod 16), so allocating one flips the Gen0 bump pointer's
+        // 16-byte parity. For large chunks, probe parity with a 40-byte array first so we never discard a huge chunk.
+        if (size >= 256 && IsAligned(new JsValue[1]))
+            _ = IsAligned(new JsValue[1]); // non-elidable parity flip back to 8 mod 16
         var chunk = new JsValue[size];
-        for (int i = 0; i < 8 && !IsAligned(chunk); i++) chunk = new JsValue[size];
+        for (int i = 0; i < 4 && !IsAligned(chunk); i++) chunk = new JsValue[size];
         return chunk;
     }
 
@@ -1199,11 +1215,14 @@ internal sealed partial class Vm
             if (creatorFn?.Module is { } module) c.Module = module;
             if (t.IsArrow)
             {
-                // arrows in a derived constructor share its this-binding (super() may run later, even in the arrow)
-                if (creator.ThisBox != null || (creator.Callee != null && creator.Callee.IsDerived && (creator.Flags & FrameFlags.Construct) != 0))
-                    c.ThisBox = creator.ThisBox ??= new ThisBox { Value = creator.This, Ctor = creator.Callee!, NewTarget = creator.NewTargetValue };
-                JsValue.Store(ref c.BoundThis, creator.This);
-                c.BoundNewTarget = creator.NewTargetValue;
+                if ((t.Flags & FunctionFlags.NoThisBinding) == 0)
+                {
+                    // arrows in a derived constructor share its this-binding (super() may run later, even in the arrow)
+                    if (creator.ThisBox != null || (creator.Callee != null && creator.Callee.IsDerived && (creator.Flags & FrameFlags.Construct) != 0))
+                        c.ThisBox = creator.ThisBox ??= new ThisBox { Value = creator.This, Ctor = creator.Callee!, NewTarget = creator.NewTargetValue };
+                    JsValue.Store(ref c.BoundThis, creator.This);
+                    c.BoundNewTarget = creator.NewTargetValue;
+                }
                 if (creatorFn?.HomeObject is { } home) c.HomeObject = home;
             }
         }
@@ -1318,7 +1337,7 @@ internal sealed partial class Vm
     /// <summary>Drops oversized register chunks so a single deep request does not keep memory alive.</summary>
     internal void TrimBuffers()
     {
-        if (_chunks.Count > 4) _chunks.RemoveRange(4, _chunks.Count - 4);
+        if (_chunks.Count > 2) _chunks.RemoveRange(2, _chunks.Count - 2);
     }
 }
 

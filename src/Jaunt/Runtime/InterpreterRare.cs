@@ -141,7 +141,7 @@ internal sealed partial class Vm
                 return pc + 4;
             case Op.ObjectRest:
             {
-                var target = new JsObject(realm, realm.ObjectPrototype);
+                var target = realm.NewObject();
                 int start = code[pc + 3], count = code[pc + 4];
                 var excl = count == 0 ? ReadOnlySpan<JsValue>.Empty : new ReadOnlySpan<JsValue>(regs, bp + start, count);
                 CopyDataProperties(target, regs[bp + code[pc + 2]], excl);
@@ -221,6 +221,27 @@ internal sealed partial class Vm
                 regs[dst] = CallValue(fv, tr < 0 ? default : regs[bp + tr], arr.ContiguousElements());
                 return pc + 5;
             }
+            case Op.CallSpread1:
+            {
+                var fv = regs[bp + code[pc + 2]];
+                int tr = code[pc + 3];
+                var src = regs[bp + code[pc + 4]];
+                int dst = bp + code[pc + 1];
+                f.Pc = pc + 5;
+                regs[dst] = CallSpread1(fv, tr < 0 ? default : regs[bp + tr], src);
+                return pc + 5;
+            }
+            case Op.CallSpread2:
+            {
+                var fv = regs[bp + code[pc + 2]];
+                int tr = code[pc + 3];
+                var srcA = regs[bp + code[pc + 4]];
+                var srcB = regs[bp + code[pc + 5]];
+                int dst = bp + code[pc + 1];
+                f.Pc = pc + 6;
+                regs[dst] = CallSpread2(fv, tr < 0 ? default : regs[bp + tr], srcA, srcB);
+                return pc + 6;
+            }
             case Op.NewSpread:
             {
                 var fv = regs[bp + code[pc + 2]];
@@ -281,8 +302,16 @@ internal sealed partial class Vm
 
             // ------------------------------------------------------------ iteration
             case Op.GetIterator:
-                regs[bp + code[pc + 1]] = new JsValue(JsTag.Empty, 0, IteratorRecord.Get(realm, regs[bp + code[pc + 2]]));
+            {
+                ref readonly var src = ref regs[bp + code[pc + 2]];
+                if (src.IsObject && src.Ref is JsArray arr && realm.IsArrayIterationPristine(arr))
+                    regs[bp + code[pc + 1]] = JsValue.InternalPair(arr, 0);
+                else if (src.IsString && realm.IsStringIterationPristine())
+                    regs[bp + code[pc + 1]] = JsValue.InternalPair(src.AsStringUnchecked, 0);
+                else
+                    regs[bp + code[pc + 1]] = new JsValue(JsTag.Empty, 0, IteratorRecord.Get(realm, src));
                 return pc + 3;
+            }
             case Op.GetIteratorObj:
             {
                 var src = regs[bp + code[pc + 2]];
@@ -303,13 +332,121 @@ internal sealed partial class Vm
             }
             case Op.IterNextOrUndef:
             {
-                var rec = (IteratorRecord)regs[bp + code[pc + 2]].Ref!;
+                ref var itv = ref regs[bp + code[pc + 2]];
+                if (itv.Ref is JsArray arr)
+                {
+                    ulong idx64 = itv.Bits;
+                    if (idx64 < arr.Length)
+                    {
+                        uint idx = (uint)idx64;
+                        if (!arr.TryGetElement(idx, out var ev)) ev = arr.GetIndex(idx, JsValue.FromObject(arr));
+                        Unsafe.AsRef(in itv.Bits) = idx64 + 1;
+                        regs[bp + code[pc + 1]] = ev;
+                    }
+                    else
+                    {
+                        Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                        regs[bp + code[pc + 1]] = default;
+                    }
+                    return pc + 3;
+                }
+                if (itv.Ref is string s)
+                {
+                    ulong idx64 = itv.Bits;
+                    if (idx64 < (ulong)s.Length)
+                    {
+                        int i = (int)idx64;
+                        char c = s[i];
+                        if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                        {
+                            regs[bp + code[pc + 1]] = new JsValue(s.Substring(i, 2));
+                            Unsafe.AsRef(in itv.Bits) = (ulong)(i + 2);
+                        }
+                        else
+                        {
+                            regs[bp + code[pc + 1]] = new JsValue(realm.CharString(c));
+                            Unsafe.AsRef(in itv.Bits) = (ulong)(i + 1);
+                        }
+                    }
+                    else
+                    {
+                        Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                        regs[bp + code[pc + 1]] = default;
+                    }
+                    return pc + 3;
+                }
+                var rec = (IteratorRecord)itv.Ref!;
                 regs[bp + code[pc + 1]] = rec.Step(out var v) ? v : default;
                 return pc + 3;
             }
             case Op.IterRest:
             {
-                var rec = (IteratorRecord)regs[bp + code[pc + 2]].Ref!;
+                ref var itv = ref regs[bp + code[pc + 2]];
+                if (itv.Ref is JsArray srcArr)
+                {
+                    ulong idx64 = itv.Bits;
+                    if (idx64 >= srcArr.Length)
+                    {
+                        Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                        regs[bp + code[pc + 1]] = JsValue.FromObject(new JsArray(realm));
+                        return pc + 3;
+                    }
+                    uint start = (uint)idx64;
+                    uint rem = srcArr.Length - start;
+                    if (srcArr.Dense && srcArr.Length <= (uint)srcArr.Items.Length)
+                    {
+                        var srcItems = srcArr.Items;
+                        bool holeFree = true;
+                        for (uint i = start; i < srcArr.Length; i++)
+                            if (srcItems[i].IsEmpty) { holeFree = false; break; }
+                        if (holeFree)
+                        {
+                            var dst = new JsValue[rem];
+                            Array.Copy(srcItems, start, dst, 0, rem);
+                            Tick((int)Math.Min(rem / 64, 1000));
+                            Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                            regs[bp + code[pc + 1]] = JsValue.FromObject(JsArray.TakingItems(realm, dst));
+                            return pc + 3;
+                        }
+                    }
+                    var outArr = new JsArray(realm, (int)Math.Min(rem, 1024));
+                    for (uint i = start; i < srcArr.Length; i++)
+                    {
+                        if (!srcArr.TryGetElement(i, out var ev)) ev = srcArr.GetIndex(i, JsValue.FromObject(srcArr));
+                        outArr.Push(ev);
+                        Tick();
+                    }
+                    Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                    regs[bp + code[pc + 1]] = JsValue.FromObject(outArr);
+                    return pc + 3;
+                }
+                if (itv.Ref is string s)
+                {
+                    var outArr = new JsArray(realm);
+                    ulong idx64 = itv.Bits;
+                    if (idx64 < (ulong)s.Length)
+                    {
+                        for (int i = (int)idx64; i < s.Length;)
+                        {
+                            char c = s[i];
+                            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                            {
+                                outArr.Push(new JsValue(s.Substring(i, 2)));
+                                i += 2;
+                            }
+                            else
+                            {
+                                outArr.Push(new JsValue(realm.CharString(c)));
+                                i++;
+                            }
+                            Tick();
+                        }
+                    }
+                    Unsafe.AsRef(in itv.Bits) = ulong.MaxValue;
+                    regs[bp + code[pc + 1]] = JsValue.FromObject(outArr);
+                    return pc + 3;
+                }
+                var rec = (IteratorRecord)itv.Ref!;
                 var arr = new JsArray(realm);
                 while (rec.Step(out var v)) { arr.Push(v); Tick(); }
                 regs[bp + code[pc + 1]] = JsValue.FromObject(arr);
@@ -337,10 +474,10 @@ internal sealed partial class Vm
                     throw JsErrors.TypeError(realm, k[code[pc + 2]].AsStringUnchecked);
                 return pc + 3;
             case Op.IterClose:
-                ((IteratorRecord)regs[bp + code[pc + 1]].Ref!).Close();
+                if (regs[bp + code[pc + 1]].Ref is IteratorRecord closeRec) closeRec.Close();
                 return pc + 2;
             case Op.IterCloseQuiet:
-                ((IteratorRecord)regs[bp + code[pc + 1]].Ref!).CloseQuiet();
+                if (regs[bp + code[pc + 1]].Ref is IteratorRecord quietRec) quietRec.CloseQuiet();
                 return pc + 2;
             case Op.ForInPrepare:
             {
@@ -354,16 +491,16 @@ internal sealed partial class Vm
             case Op.GetTemplateObject:
             {
                 ref var ic = ref f.Feedback.Ics[code[pc + 3]];
-                if (ic.Cell is not JsArray tobj)
+                if (ic.Target is not JsArray tobj)
                 {
                     tobj = CreateTemplateObject((TemplateSite)f.T.Objects[code[pc + 2]]);
-                    ic.Cell = tobj;
+                    ic.Target = tobj;
                 }
                 regs[bp + code[pc + 1]] = JsValue.FromObject(tobj);
                 return pc + 4;
             }
             case Op.NewRegExp:
-                regs[bp + code[pc + 1]] = JsValue.FromObject(RegExpBuiltins.CreateAtSite(realm, k[code[pc + 2]].AsStringUnchecked, k[code[pc + 3]].AsStringUnchecked, ref f.Feedback.Ics[code[pc + 4]].Cell));
+                regs[bp + code[pc + 1]] = JsValue.FromObject(RegExpBuiltins.CreateAtSite(realm, k[code[pc + 2]].AsStringUnchecked, k[code[pc + 3]].AsStringUnchecked, ref f.Feedback.Ics[code[pc + 4]].Target));
                 return pc + 5;
             case Op.CreateArguments:
                 regs[bp + code[pc + 1]] = JsValue.FromObject(CreateArgumentsObject(f));

@@ -48,7 +48,7 @@ internal static class BigIntBuiltins
         {
             var x = ThisBigInt(a, "BigInt.prototype.toLocaleString");
             // ECMA-402 20.3.1: format the exact value with a new %Intl.NumberFormat%(locales, options)
-            if (a.Realm.Intl != null)
+            if (FeatureSwitches.IntlEnabled && a.Realm.Intl != null)
                 return new JsValue(IntlNumberFormat.CreateRecord(a.Realm, a[0], a[1]).Format(new IntlMathValue(BigIntOps.ToString(x, 10, a.Realm.Vm))));
             return new JsValue(a.Realm.Charged(BigIntOps.ToString(x, 10, a.Realm.Vm)));
         });
