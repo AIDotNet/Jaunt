@@ -3,6 +3,46 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
+## 1.0.5 (2026-12-10)
+
+A performance release. No public API change.
+
+### Performance
+
+- VM-wide megamorphic and keyed caches are now lazily allocated struct arrays. An empty engine retains 9.1 KiB
+  instead of 108.3 KiB, and its classes retain 24.0 KiB instead of 123.9 KiB.
+- An inline-cache entry shrank from 48 to 32 bytes: the mutually exclusive holder, new-shape and cell fields share one
+  `Target` field.
+- Realm construction shares immutable `LazyFunction` descriptors in predicted bulk layouts, pools its bulk scratch
+  tables, replaces the group-initialization flags with a `uint` bitmask, and allocates global lexical bindings, the
+  unhandled-rejection list, the symbol registry and the module table only when first used. A new realm's core heap
+  dropped from 105.6 KiB to 5.9 KiB and realm creation from 13.91 to 10.42 µs.
+- `JsEngine.Invoke` with two or three arguments passes them through a stack-allocated `InlineArray` instead of
+  engine-owned argument arrays.
+- `for-of` over a pristine array or string iterates inline through `JsValue.InternalPair`, with no iterator record or
+  result object allocated per step. `compute/nbody` allocation dropped by 99.6%.
+- New `CallSpread1` and `CallSpread2` instructions handle `f(...xs)` and `f(...xs, ...ys)` over pristine dense arrays
+  without materializing argument arrays. In the benchmark corpus, `event-emitter-lru` allocated 46.3% less,
+  `closures` 25.6% less allocation and 15.8% less time, and `destructure-spread` 25.2% less allocation and 8.4% less
+  time.
+- A new dense array starts its push capacity at 4 instead of 8. `FillDense` stores without a write barrier;
+  `slice`, `map`, `TryAppendDense` and rest-from-iterator skip redundant hole marking; object rest uses an
+  exact-size fast add path; and result sinks and callback arguments are structs rather than per-call objects.
+- Function-template source positions are VLQ delta-encoded, about 70% smaller than the previous struct array.
+  `JsClosure` shrank from 136 to 128 bytes, `JsBuiltin` keeps two slots for non-constructors and dispatches redirected
+  builtins through an `IsRedirected` fast path, and ordered-table number bit hashing is shorter.
+
+### Added
+
+- NativeAOT/ILLink feature switches `Jaunt.EnableIntl` and `Jaunt.EnableTemporal`, both enabled by default. A host that
+  does not need those subsystems can set either to `false` with `Trim="true"` to remove their code and tables from the
+  published binary.
+
+### Quality
+
+- Verified with 652/652 unit tests on `net10.0`, 279/279 tests with `JAUNT_POISON_REGISTERS=1`, and zero AOT/trim
+  warnings from the AOT host on `net10.0` and `net11.0`.
+
 ## 1.0.4 (2026-12-08)
 
 A performance release. No breaking public API change: `JsEngine.Invoke` and `JsExecution.Invoke` gain additive
