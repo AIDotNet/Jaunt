@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
-    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net8.0;net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net11.0;net11.0</TargetFrameworks>
     <RootNamespace>Jaunt</RootNamespace>
     <AssemblyName>Jaunt</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
@@ -42,8 +42,8 @@
     <!-- the source generator ships inside this package, so [JsSerializable] works from a single PackageReference.
          Build ordering only: the engine neither references nor runs it, and it never becomes a package dependency. -->
     <ProjectReference Include="../Jaunt.Generators/Jaunt.Generators.csproj" ReferenceOutputAssembly="false" PrivateAssets="all"
-                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained;TargetFramework" SetTargetFramework="TargetFramework=netstandard2.0" />
-    <None Include="../Jaunt.Generators/bin/$(Configuration)/netstandard2.0/Jaunt.Generators.dll" Visible="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained;TargetFramework" SetTargetFramework="TargetFramework=net11.0" />
+    <None Include="../Jaunt.Generators/bin/$(Configuration)/net11.0/Jaunt.Generators.dll" Visible="false"
           Pack="true" PackagePath="analyzers/dotnet/cs" />
   </ItemGroup>
   <ItemGroup>

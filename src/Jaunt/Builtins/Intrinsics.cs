@@ -28,7 +28,7 @@ internal static class FeatureSwitches
 /// <summary>Creates the intrinsic objects and global bindings of a realm.</summary>
 internal enum IntrinsicGroup
 {
-    Object, Function, Error, Symbol, Iterator, Array, String, Number, Math, Json, MapSet, Promise, RegExp, Date, Reflect, Proxy, TypedArray, Globals, BigInt, FunctionKinds, Temporal, Intl, ShadowRealm,
+    Object, Function, Error, Symbol, Iterator, Array, String, Number, Math, Json, MapSet, Promise, RegExp, Date, Reflect, Proxy, TypedArray, Globals, BigInt, FunctionKinds, Temporal, Intl, ShadowRealm, Wasm,
     Count_,
 }
 
@@ -74,6 +74,7 @@ internal static class Intrinsics
             ["Temporal"] = IntrinsicGroup.Temporal,
             ["Intl"] = IntrinsicGroup.Intl,
             ["ShadowRealm"] = IntrinsicGroup.ShadowRealm,
+            ["WebAssembly"] = IntrinsicGroup.Wasm,
         };
         foreach (var k in Enum.GetValues<TypedKind>()) d[k + "Array"] = IntrinsicGroup.TypedArray;
         return d;
@@ -128,6 +129,7 @@ internal static class Intrinsics
             case IntrinsicGroup.Temporal: if (FeatureSwitches.TemporalEnabled) TemporalBuiltins.Setup(r); break;
             case IntrinsicGroup.Intl: if (FeatureSwitches.IntlEnabled) IntlBuiltins.Setup(r); break;
             case IntrinsicGroup.ShadowRealm: ShadowRealms.Setup(r); break;
+            case IntrinsicGroup.Wasm: WasmBuiltins.Setup(r); break;
         }
     }
 

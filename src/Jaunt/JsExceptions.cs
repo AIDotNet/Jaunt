@@ -32,33 +32,59 @@ public sealed class JsException : Exception
     {
         if (value.IsObject && value.Ref is JsObject o)
         {
-            string name = "Error", msg = "", stack = "";
+            string name = "Error", message = "", stack = "";
             try
             {
                 var n = o.Get("name");
                 if (n.IsString) name = n.AsStringUnchecked;
-                else if (o is not JsError)
-                {
-                    // thrown non-Error objects (e.g. test harness errors): use the constructor's name
-                    var c = o.Get("constructor");
-                    if (c.IsObject && c.AsObjectUnchecked.Get("name") is { IsString: true } cn && cn.AsStringUnchecked.Length > 0) name = cn.AsStringUnchecked;
-                }
+                else if (o is not JsError && o.Get("constructor") is { IsObject: true } c && c.AsObjectUnchecked.Get("name") is { IsString: true } cn)
+                    name = cn.AsStringUnchecked;
                 var m = o.Get("message");
-                if (m.IsString) msg = m.AsStringUnchecked;
+                if (m.IsString) message = m.AsStringUnchecked;
             }
             catch (JsThrowException) { }
-            if (o is JsError e)
+            if (o is JsError error)
             {
-                stack = e.StackTrace;
-                if (name == "Error" && e.Name.Length > 0) name = e.Name;
-                return new JsException(name, msg, stack, value, e.HostException);
+                stack = error.StackTrace;
+                if (name == "Error" && error.Name.Length > 0) name = error.Name;
+                return new JsException(name, message, stack, value, error.HostException);
             }
-            return new JsException(name, msg.Length > 0 ? msg : ObjectDescription(o), stack, value, null);
+            return new JsException(name, message.Length > 0 ? message : "[object " + o.ClassName + "]", stack, value, null);
         }
         return new JsException("", "Uncaught " + value.ToString(), "", value, null);
     }
 
-    private static string ObjectDescription(JsObject o) => "[object " + o.ClassName + "]";
+    /// <summary>Describes a throw captured by a host bridge without executing getters, proxy traps or toString.</summary>
+    public static JsException FromThrownValue(JsValue value)
+    {
+        if (!value.IsObject || value.Ref is not JsObject o)
+            return new JsException("", "Uncaught " + value.ToString(), "", value, null);
+
+        var error = o as JsError;
+        var name = Text(o, "name");
+        if (error != null && (name == null || name == "Error")) name = error.Name;
+        if (name == null && ReadData(o, "constructor").Ref is JsObject ctor) name = Text(ctor, "name");
+        var message = Text(o, "message") ?? error?.MessageText;
+        if (error == null && string.IsNullOrEmpty(message))
+        {
+            var code = ReadData(o, "code");
+            message = code.IsString || code.IsNumber ? "code: " + code : value.ToString();
+        }
+        return new JsException(name ?? "Error", message ?? "", error?.StackTrace ?? "", value, error?.HostException);
+    }
+
+    private static string? Text(JsObject o, string key) => ReadData(o, key) is { IsString: true } v ? v.AsStringUnchecked : null;
+
+    private static JsValue ReadData(JsObject? o, string key)
+    {
+        // Inspect only ordinary storage, with a bound even for very deep prototype chains.
+        for (int i = 0; o != null && i < 32; i++, o = o.Proto)
+        {
+            int slot = o.FindOwn(key, out var flags);
+            if (slot >= 0) return (flags & PropFlags.Accessor) == 0 ? o.ReadSlot(slot) : default;
+        }
+        return default;
+    }
 }
 
 /// <summary>Kinds of resource limits enforced by the engine.</summary>

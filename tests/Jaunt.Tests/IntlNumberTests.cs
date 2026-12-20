@@ -20,7 +20,9 @@ public class IntlNumberTests
     }
 
     [Theory]
+    [InlineData("new Intl.NumberFormat('en-US').format(1234.5)", "1,234.5")]
     [InlineData("new Intl.NumberFormat('en-US').format(1234567.891)", "1,234,567.891")]
+    [InlineData("new Intl.NumberFormat('zh-CN').format(1234)", "1,234")]
     [InlineData("new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(-1234.5)", "-1.234,50 €")]
     [InlineData("new Intl.NumberFormat('en', { notation: 'compact' }).format(1234567)", "1.2M")]
     [InlineData("new Intl.NumberFormat('en', { style: 'percent' }).format(0.256)", "26%")]
@@ -33,6 +35,13 @@ public class IntlNumberTests
     [InlineData("new Intl.NumberFormat('en').format(NaN) + new Intl.NumberFormat('en').format(-Infinity)", "NaN-∞")]
     [InlineData("new Intl.NumberFormat('en', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).formatRange(2.9, 3.1)", "~$3")]
     public void Format(string src, string expected) => Check(src, expected);
+
+    [Fact]
+    public void NumberFormatUsesChineseLocale()
+    {
+        Check("new Intl.NumberFormat('zh-CN').format(12345.6)", "12,345.6");
+        Check("new Intl.NumberFormat('ja-JP', { style: 'currency', currency: 'JPY' }).resolvedOptions().currency", "JPY");
+    }
 
     [Fact]
     public void FormatToParts() => Check(
@@ -61,6 +70,12 @@ public class IntlNumberTests
     public void FormatGetterIsBoundAndCached() => Check(
         "var nf = new Intl.NumberFormat('en'); var f = nf.format; (f === nf.format) + ',' + f(1e6) + ',' + f.length + ',' + JSON.stringify(f.name)",
         "true,1,000,000,1,\"\"");
+
+    [Fact]
+    public void PluralRulesJapaneseHasSingleCategory()
+    {
+        Check("var p = new Intl.PluralRules('ja'); [p.select(0), p.select(1), p.select(2), p.resolvedOptions().pluralCategories.join()].join('|')", "other|other|other|other");
+    }
 
     [Theory]
     [InlineData("new Intl.PluralRules('en').select(1)", "one")]

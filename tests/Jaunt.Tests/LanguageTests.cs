@@ -88,6 +88,9 @@ public class LanguageTests
     [InlineData("-1.5e300 * 1e10", "-Infinity")]
     [InlineData("(255).toString(16)", "ff")]
     [InlineData("(0.5).toString(2)", "0.1")]
+    [InlineData("(2 ** 64).toString(36)", "3w5e11264sgsg")]
+    [InlineData("(2 ** 63).toString(36) === (2n ** 63n).toString(36)", "true")]
+    [InlineData("Number.MAX_VALUE.toString(36) === BigInt(Number.MAX_VALUE).toString(36)", "true")]
     [InlineData("'b' in {b: 1}", "true")]
     [InlineData("delete ({a:1}).a", "true")]
     // variables & scoping
