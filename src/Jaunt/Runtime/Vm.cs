@@ -360,8 +360,8 @@ internal sealed partial class Vm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void EnterNative()
     {
+        if (!StackIsSufficient()) NativeStackOverflow();
         if (Sp > --_spLimit) StackOverflow();
-        if (!StackIsSufficient()) StackOverflow();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -411,7 +411,7 @@ internal sealed partial class Vm
     private void StackOverflow()
     {
         _spLimit++;
-        throw new JsTerminationException(TerminationKind.StackDepth, $"Maximum call stack depth ({MaxDepth}) exceeded.", Depth + 1, MaxDepth);
+        StackOverflowFrame();
     }
 
     // ------------------------------------------------------------------ register stack and frames
@@ -914,8 +914,12 @@ internal sealed partial class Vm
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void StackOverflowFrame() =>
+    private void StackOverflowFrame()
+    {
+        if (Realm.Engine?.Options.Limits.CatchableStackOverflow == true && StackIsSufficient())
+            throw JsErrors.RangeError(Realm, "Maximum call stack size exceeded");
         throw new JsTerminationException(TerminationKind.StackDepth, $"Maximum call stack depth ({MaxDepth}) exceeded.", Depth + 1, MaxDepth);
+    }
 
     /// <summary>Pops a frame: releases its register window and drops the per-call references the pooled frame holds.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

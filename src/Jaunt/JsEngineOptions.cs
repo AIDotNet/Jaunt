@@ -26,6 +26,9 @@ public sealed class JsLimits
     public long MaxInstructions { get; init; }
     /// <summary>Maximum JS call/resume depth (also bounded by available native stack).</summary>
     public int MaxStackDepth { get; init; } = 10_000;
+    /// <summary>Report bytecode call-depth exhaustion as a catchable JS RangeError, as in browsers.
+    /// The depth cap is unchanged. Native stack exhaustion still terminates the engine.</summary>
+    public bool CatchableStackOverflow { get; init; }
     /// <summary>
     /// Conservative realm-lifetime accounting of engine allocations (objects, properties, array/string storage).
     /// This is not a CLR heap or RSS limit. 0 = unlimited.

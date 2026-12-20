@@ -316,6 +316,23 @@ public class LanguageTests
     }
 
     [Fact]
+    public void CatchableStackOverflowHonorsDepthAndLeavesEngineUsable()
+    {
+        using var e = new JsEngine(new JsEngineOptions
+        {
+            Limits = new JsLimits { MaxStackDepth = 100, CatchableStackOverflow = true }
+        });
+        Assert.True(e.Evaluate("""
+            let calls = 0;
+            function probe() { ++calls; return probe(); }
+            try { probe(); } catch (e) { e instanceof RangeError && calls > 90 && calls <= 100; }
+            """).AsBoolean());
+        Assert.Equal("RangeError", Assert.Throws<JsException>(() => e.Evaluate("probe()")).Name);
+        Assert.False(e.IsFaulted);
+        Assert.Equal(42.0, e.Evaluate("21 * 2").AsNumber());
+    }
+
+    [Fact]
     public void DeepButLegalRecursionWorks()
     {
         using var e = new JsEngine();
