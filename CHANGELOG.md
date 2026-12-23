@@ -3,6 +3,30 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
+## Unreleased
+
+### Breaking changes
+
+- Minimum target framework is now .NET 10. `Jaunt` and `Jaunt.Jit` ship `net10.0` and `net11.0` assets; .NET 8 assets
+  were removed. `Jaunt.Generators` remains `netstandard2.0` so the bundled analyzer works in every SDK/IDE host.
+
+### Added
+
+- JSON/JSON5/JSONL and DocNode root input conveniences, keeping ordinary JavaScript blocks and statements unchanged.
+- Opt-in TypeScript syntax erasure via `JsCompileOptions.EnableTypeScript` (compilation support only; no type checking).
+- Experimental `WebAssembly` subset (module validation/instantiation, memory, tables, globals, and integer functions).
+- `IJsDynamicModuleResolver` for host-driven asynchronous dynamic `import()` resolution.
+- `JsLimits.CatchableStackOverflow` to surface bytecode depth exhaustion as a catchable JavaScript `RangeError`.
+- `JsCompileOptions.EnableDecorators` can disable stage-3 decorator parsing; decorators remain enabled by default.
+
+### Fixed
+
+- Large `Number.prototype.toString(radix)` values at or above `2^64` now format correctly.
+- Dynamic import host completions now wake the async execution pump, honor cancellation, and propagate engine limits
+  instead of turning them into catchable `TypeError`s.
+- `JsException.FromThrownValue` describes thrown values without running user getters/traps; empty constructor names
+  fall back to `Error`.
+
 ## 1.0.6 (2026-12-23)
 
 Adds the opt-in `Jaunt.Jit` tiered IL JIT compiler package and delivers major non-JIT interpreter and NativeAOT

@@ -106,7 +106,7 @@ public sealed class RootInputExtensionTests
         using var engine = new JsEngine();
         engine.Execute("var x = 0;");
         engine.Evaluate("{ x = true ? 1 : 2 }");
-        Assert.Equal(2.0, engine.Evaluate("x").AsNumber());
+        Assert.Equal(1.0, engine.Evaluate("x").AsNumber());
         engine.Execute("var ran = false;");
         engine.Evaluate("{ outer: while(true) { ran = true; break outer; } }");
         Assert.True(engine.Evaluate("ran").AsBoolean());
