@@ -3,7 +3,7 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
-## Unreleased
+## 1.0.7 (2026-12-23)
 
 ### Breaking changes
 
@@ -12,12 +12,63 @@ counts as public API.
 
 ### Added
 
+- **Bulk binary & TypedArray host transfer APIs**:
+  - `JsTypeInfo.Bytes` (`byte[]` ↔ `Uint8Array`), `JsTypeInfo.Float64Array` (`double[]` ↔ `Float64Array`),
+    `JsTypeInfo.Int32Array` (`int[]` ↔ `Int32Array`), and `JsTypeInfo.Single` (`float`).
+  - Zero-intermediate-allocation `JsExecution` span APIs: `FromBytes`, `FromFloat64Array`, `FromInt32Array`, `ToBytes`,
+    `ToFloat64Array`, `ToInt32Array`, `CopyBytes`, and `CopyFloat64Array`.
+  - `Jaunt.Generators` (`[JsSerializable]`) now maps `byte[]` to `JsTypeInfo.Bytes` and `float` to `JsTypeInfo.Single`.
+- **C# 15 language support on .NET 11 SDK**: `Directory.Build.props` enables `<LangVersion>15.0</LangVersion>` when
+  building with .NET 11 SDK (retaining C# 14 compatibility on .NET 10 SDK) and adopts C# 15 collection expression
+  arguments (`[with(capacity: ...)]`, `[with(capacity: ..., comparer: ...)]`).
+- **Complex enterprise large-data transfer benchmark** (`--biz` / `--biz --jit` in `BusinessDataBench.cs`): e-commerce
+  batch settlement DTO pipeline (2,000 orders / 10,000 lines), ~940 KB UTF-8 JSON telemetry ETL, and 100K-element
+  time-series analytics (`JsArray` vs bulk `TypedArray`).
 - JSON/JSON5/JSONL and DocNode root input conveniences, keeping ordinary JavaScript blocks and statements unchanged.
 - Opt-in TypeScript syntax erasure via `JsCompileOptions.EnableTypeScript` (compilation support only; no type checking).
 - Experimental `WebAssembly` subset (module validation/instantiation, memory, tables, globals, and integer functions).
 - `IJsDynamicModuleResolver` for host-driven asynchronous dynamic `import()` resolution.
 - `JsLimits.CatchableStackOverflow` to surface bytecode depth exhaustion as a catchable JavaScript `RangeError`.
 - `JsCompileOptions.EnableDecorators` can disable stage-3 decorator parsing; decorators remain enabled by default.
+
+### Performance
+
+- **Large-data DTO marshaling (`JsTypeInfo` / `JsConversionContext`)**:
+  - Value-type `PathSegment[]` stack eliminates per-property and per-element string allocations (`"." + name`, `"[" + i + "]"`)
+    on the success path.
+  - `JsObjectTypeInfoBuilder<T>.Built` caches the final shared `Shape` for one-shot object construction on `Write` and
+    uses a re-entrant monomorphic `ShapeReadCache` for O(1) slot reads on `Read`.
+  - `List<T>` / `T[]` descriptors write and read directly against `JsArray` backing storage via `CollectionsMarshal` and
+    `JsArray.TakingItems` with zero-delegate specialized fast paths for `double`, `int`, and `string` arrays/lists.
+  - On the 2,000-order / 10,000-line DTO settlement benchmark: `FromObject` improved **3.3x–3.6x** (32.67 → 9.03–9.92 ms,
+    −65% alloc), `ToObject` improved **5.55x** (8.05 → 1.45 ms, −83% alloc), `JsArray` 100K numeric marshal improved
+    **10.5x** (12.50 → 1.19 ms, −83% alloc), and bulk `TypedArray` transfer runs at **0.48 ms in / 0.09 ms out (0 KB alloc)**.
+- **Direct UTF-8 JSON channel (`JsonUtf8`)**:
+  - `JsExecution.ParseJson(ReadOnlySpan<byte>)` parses UTF-8 directly without intermediate UTF-16 transcoding, using
+    SIMD `SearchValues<byte>`, predictive `(depth, key-prefix)` zero-resize object layouts, 128-entry UTF-8 key caching,
+    15-digit integer parsing, and `Utf8Parser` floats (**−25% latency, −44% allocation** on 940 KB telemetry JSON).
+  - `JsExecution.ToJsonUtf8` and `JsExecution.WriteJson(JsValue, IBufferWriter<byte>)` serialize directly to UTF-8 via a
+    pooled 8 KB staging buffer and `NumberFormatting.FormatFiniteUtf8`, cutting `WriteJson` allocation by **99.8%**
+    (118.1 → 0.2 KB).
+- **Bytecode compiler, interpreter, and NativeAOT**:
+  - Non-derived, non-arrow, non-generator functions referencing `this` ≥ 2 times cache `this` in a dedicated register
+    at prologue (cutting 20%–36% of bytecode dispatches in `this`-heavy methods and constructors).
+  - New fused `Op.NewObjectLiteral` instruction constructs 1–8 property static data literals directly at their cached
+    final `Shape` in one opcode (including direct unboxed stores in Tier 2 JIT). `objects` improved **−17%** in
+    interpreter (6719 → 5582 µs, 6.02x vs Jint) and **−20%** in JIT (4931 → 3936 µs).
+  - `Op.IterNext` supports paged arrays (`TryGetElement`) in both interpreter and JIT; `Op.TailCall` reuses frames in
+    place on same-realm ≤4-arg calls; `PushConstructFrame` emits lightweight `FrameFlags.Construct` frames with an
+    inline `Return:` fast path and cached `ConstructRootShape` on `Feedback`.
+- **`Jaunt.Jit` runtime breakthroughs**:
+  - Direct JIT dispatch for shallow non-self `JitTailCall`, `JitCallCachedGetter`, `JitSuperCall`, and `JitRunFieldInit`
+    (deep/self strict PTC still delegates to O(1)-stack interpreter). `classes` under JIT improved **−27%** (3294 → 2400 µs).
+  - Hoisted unboxed `JitFastEntry` tight loops in `Array.prototype.map`/`filter`/`reduce`/`some`/`every`/`forEach`
+    (`TryRunJitArrayIterate` / `TryRunJitArrayReduce`). `arrays` under JIT improved **−39%** (1271 → 780 µs); overall
+    JIT geomean reached **2.01x** over the optimized interpreter with 0 deopts.
+- **Realm cold start & memory**:
+  - Registered `DataView.prototype.get*/set*` (22 methods), `TypedArray` `keys`/`entries`, and `Date.prototype.get*/set*`
+    (~35 methods, using `stackalloc` in setters) lazily. `+ Date` realm setup dropped **−75% memory / −37% time**
+    (7.2 → 1.8 KB, 3.66 → 2.29 µs) and `+ TypedArray` dropped **−17% memory / −12% time** (35.9 → 29.9 KB).
 
 ### Fixed
 
@@ -26,6 +77,11 @@ counts as public API.
   instead of turning them into catchable `TypeError`s.
 - `JsException.FromThrownValue` describes thrown values without running user getters/traps; empty constructor names
   fall back to `Error`.
+
+### Quality
+
+- Verified with 763/763 `Jaunt.Tests` on `net10.0` (including 763/763 under `JAUNT_POISON_REGISTERS=1`), 27/27
+  `Jaunt.Jit.Tests`, and zero warnings from `samples/Jaunt.AotHost` under `IlcTreatWarningsAsErrors=true`.
 
 ## 1.0.6 (2026-12-23)
 
