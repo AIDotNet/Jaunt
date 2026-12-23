@@ -140,6 +140,11 @@ if (args.Length > 0 && args[0] == "--jit-cross")
     JitBench.RunCross(args.Skip(1).ToArray());
     return;
 }
+if (args.Length > 0 && args[0] == "--biz")
+{
+    BusinessDataBench.Run(args.Skip(1).ToArray());
+    return;
+}
 if (args.Length > 0 && args[0] == "--deep")
 {
     Environment.ExitCode = Jaunt.Benchmarks.Deep.DeepBench.Run(args.Skip(1).ToArray());

@@ -29,7 +29,7 @@ internal enum Op : int
     GetSuper, SetSuper, LoadSuperBase,
     DefineProp, DefinePropK, DefineAccessor, DefineMethod, SetProto,
     CopyDataProps, ObjectRest,
-    NewObject, NewArray, ArrayPush, ArrayPushHole, ArraySpread,
+    NewObject, NewObjectLiteral, NewArray, ArrayPush, ArrayPushHole, ArraySpread,
     Add, Sub, Mul, Div, Mod, Exp, BitAnd, BitOr, BitXor, Shl, Shr, UShr,
     Eq, Ne, StrictEq, StrictNe, Lt, Le, Gt, Ge, InstanceOf, In,
     Neg, Plus, Not, BitNot, Typeof, ToNumeric, Inc, Dec, ToPropertyKey, ToPropertyKeyChk, ToStringOp,
@@ -142,7 +142,7 @@ internal static class OpInfo
         S(Op.GetSuper, R, R, R, R); S(Op.SetSuper, R, R, R, R); S(Op.LoadSuperBase, R);
         S(Op.DefineProp, R, R, R); S(Op.DefinePropK, R, K, R, C); S(Op.DefineFieldK, R, K, R, C); S(Op.DefineAccessor, R, R, R, I); S(Op.DefineMethod, R, R, R); S(Op.SetProto, R, R);
         S(Op.CopyDataProps, R, R, I); S(Op.ObjectRest, R, R, O, N);
-        S(Op.NewObject, R, I); S(Op.NewArray, R, I); S(Op.ArrayPush, R, R); S(Op.ArrayPushHole, R); S(Op.ArraySpread, R, R, I);
+        S(Op.NewObject, R, I); S(Op.NewObjectLiteral, R, B, C, R, N); S(Op.NewArray, R, I); S(Op.ArrayPush, R, R); S(Op.ArrayPushHole, R); S(Op.ArraySpread, R, R, I);
         foreach (var op in new[] { Op.Add, Op.Sub, Op.Mul, Op.Div, Op.Mod, Op.Exp, Op.BitAnd, Op.BitOr, Op.BitXor, Op.Shl, Op.Shr, Op.UShr,
                      Op.Eq, Op.Ne, Op.StrictEq, Op.StrictNe, Op.Lt, Op.Le, Op.Gt, Op.Ge, Op.InstanceOf, Op.In })
             S(op, R, R, R);

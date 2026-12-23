@@ -178,25 +178,25 @@ internal static class DateBuiltins
         r.Method(ctor, "parse", 1, static (in NativeArgs a) => new JsValue(Parse(a.Realm, Operations.ToString(a.Realm, a[0]))));
         r.Method(ctor, "UTC", 7, static (in NativeArgs a) => new JsValue(TimeClip(FromComponents(a.Realm, a))));
 
-        Getter(r, proto, "getTime", (realm, t) => t);
-        Getter(r, proto, "valueOf", (realm, t) => t);
-        Getter(r, proto, "getFullYear", (realm, t) => YearFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getMonth", (realm, t) => MonthFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getDate", (realm, t) => DateFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getDay", (realm, t) => WeekDay(LocalTime(realm, t)));
-        Getter(r, proto, "getHours", (realm, t) => HourFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getMinutes", (realm, t) => MinFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getSeconds", (realm, t) => SecFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getMilliseconds", (realm, t) => MsFromTime(LocalTime(realm, t)));
-        Getter(r, proto, "getUTCFullYear", (realm, t) => YearFromTime(t));
-        Getter(r, proto, "getUTCMonth", (realm, t) => MonthFromTime(t));
-        Getter(r, proto, "getUTCDate", (realm, t) => DateFromTime(t));
-        Getter(r, proto, "getUTCDay", (realm, t) => WeekDay(t));
-        Getter(r, proto, "getUTCHours", (realm, t) => HourFromTime(t));
-        Getter(r, proto, "getUTCMinutes", (realm, t) => MinFromTime(t));
-        Getter(r, proto, "getUTCSeconds", (realm, t) => SecFromTime(t));
-        Getter(r, proto, "getUTCMilliseconds", (realm, t) => MsFromTime(t));
-        Getter(r, proto, "getTimezoneOffset", (realm, t) => (t - LocalTime(realm, t)) / 60000);
+        r.Method(proto, "getTime", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(t); });
+        r.Method(proto, "valueOf", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(t); });
+        r.Method(proto, "getFullYear", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(YearFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getMonth", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MonthFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getDate", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(DateFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getDay", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(WeekDay(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getHours", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(HourFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getMinutes", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MinFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getSeconds", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(SecFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getMilliseconds", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MsFromTime(LocalTime(a.Realm, t))); });
+        r.Method(proto, "getUTCFullYear", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(YearFromTime(t)); });
+        r.Method(proto, "getUTCMonth", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MonthFromTime(t)); });
+        r.Method(proto, "getUTCDate", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(DateFromTime(t)); });
+        r.Method(proto, "getUTCDay", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(WeekDay(t)); });
+        r.Method(proto, "getUTCHours", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(HourFromTime(t)); });
+        r.Method(proto, "getUTCMinutes", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MinFromTime(t)); });
+        r.Method(proto, "getUTCSeconds", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(SecFromTime(t)); });
+        r.Method(proto, "getUTCMilliseconds", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(MsFromTime(t)); });
+        r.Method(proto, "getTimezoneOffset", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue((t - LocalTime(a.Realm, t)) / 60000); });
 
         r.Method(proto, "setTime", 1, static (in NativeArgs a) =>
         {
@@ -204,23 +204,23 @@ internal static class DateBuiltins
             d.Time = TimeClip(Operations.ToNumber(a.Realm, a[0]));
             return new JsValue(d.Time);
         });
-        Setter(r, proto, "setMilliseconds", 1, local: true, 3);
-        Setter(r, proto, "setUTCMilliseconds", 1, local: false, 3);
-        Setter(r, proto, "setSeconds", 2, local: true, 2);
-        Setter(r, proto, "setUTCSeconds", 2, local: false, 2);
-        Setter(r, proto, "setMinutes", 3, local: true, 1);
-        Setter(r, proto, "setUTCMinutes", 3, local: false, 1);
-        Setter(r, proto, "setHours", 4, local: true, 0);
-        Setter(r, proto, "setUTCHours", 4, local: false, 0);
-        DateSetter(r, proto, "setDate", 1, local: true, 2);
-        DateSetter(r, proto, "setUTCDate", 1, local: false, 2);
-        DateSetter(r, proto, "setMonth", 2, local: true, 1);
-        DateSetter(r, proto, "setUTCMonth", 2, local: false, 1);
-        DateSetter(r, proto, "setFullYear", 3, local: true, 0);
-        DateSetter(r, proto, "setUTCFullYear", 3, local: false, 0);
+        r.Method(proto, "setMilliseconds", 1, static (in NativeArgs a) => ApplyTimeSet(a, local: true, 3));
+        r.Method(proto, "setUTCMilliseconds", 1, static (in NativeArgs a) => ApplyTimeSet(a, local: false, 3));
+        r.Method(proto, "setSeconds", 2, static (in NativeArgs a) => ApplyTimeSet(a, local: true, 2));
+        r.Method(proto, "setUTCSeconds", 2, static (in NativeArgs a) => ApplyTimeSet(a, local: false, 2));
+        r.Method(proto, "setMinutes", 3, static (in NativeArgs a) => ApplyTimeSet(a, local: true, 1));
+        r.Method(proto, "setUTCMinutes", 3, static (in NativeArgs a) => ApplyTimeSet(a, local: false, 1));
+        r.Method(proto, "setHours", 4, static (in NativeArgs a) => ApplyTimeSet(a, local: true, 0));
+        r.Method(proto, "setUTCHours", 4, static (in NativeArgs a) => ApplyTimeSet(a, local: false, 0));
+        r.Method(proto, "setDate", 1, static (in NativeArgs a) => ApplyDateSet(a, local: true, 2));
+        r.Method(proto, "setUTCDate", 1, static (in NativeArgs a) => ApplyDateSet(a, local: false, 2));
+        r.Method(proto, "setMonth", 2, static (in NativeArgs a) => ApplyDateSet(a, local: true, 1));
+        r.Method(proto, "setUTCMonth", 2, static (in NativeArgs a) => ApplyDateSet(a, local: false, 1));
+        r.Method(proto, "setFullYear", 3, static (in NativeArgs a) => ApplyDateSet(a, local: true, 0));
+        r.Method(proto, "setUTCFullYear", 3, static (in NativeArgs a) => ApplyDateSet(a, local: false, 0));
 
         // Annex B
-        Getter(r, proto, "getYear", (realm, t) => YearFromTime(LocalTime(realm, t)) - 1900);
+        r.Method(proto, "getYear", 0, static (in NativeArgs a) => { double t = ThisDate(a).Time; return double.IsNaN(t) ? JsValue.NaN : new JsValue(YearFromTime(LocalTime(a.Realm, t)) - 1900); });
         r.Method(proto, "setYear", 1, static (in NativeArgs a) =>
         {
             var realm = a.Realm;
@@ -301,64 +301,43 @@ internal static class DateBuiltins
         throw JsErrors.TypeError(a.Realm, "this is not a Date object.");
     }
 
-    private static void Getter(Realm r, JsObject proto, string name, Func<Realm, double, double> f)
+    private static JsValue ApplyTimeSet(in NativeArgs a, bool local, int first)
     {
-        var fn = r.MethodEager(proto, name, 0, static (in NativeArgs a) =>
-        {
-            var d = ThisDate(a);
-            if (double.IsNaN(d.Time)) return JsValue.NaN;
-            return new JsValue(((Func<Realm, double, double>)a.Callee.State!)(a.Realm, d.Time));
-        });
-        fn.State = f;
+        var realm = a.Realm;
+        var d = ThisDate(a);
+        double t0 = d.Time; // read before any argument coercion
+        Span<double> given = stackalloc double[4];
+        int count = Math.Max(1, Math.Min(a.Length, 4 - first));
+        for (int i = 0; i < count; i++) given[i] = Operations.ToNumber(realm, a[i]);
+        if (double.IsNaN(t0)) return JsValue.NaN;
+        double t = local ? LocalTime(realm, t0) : t0;
+        Span<double> parts = stackalloc double[4] { HourFromTime(t), MinFromTime(t), SecFromTime(t), MsFromTime(t) };
+        for (int i = 0; i < count; i++) parts[first + i] = given[i];
+        double nd = MakeDate(Day(t), MakeTime(parts[0], parts[1], parts[2], parts[3]));
+        d.Time = TimeClip(local ? Utc(realm, nd) : nd);
+        return new JsValue(d.Time);
     }
 
-    private static void Setter(Realm r, JsObject proto, string name, int length, bool local, int first)
+    private static JsValue ApplyDateSet(in NativeArgs a, bool local, int first)
     {
-        var fn = r.MethodEager(proto, name, length, static (in NativeArgs a) =>
+        var realm = a.Realm;
+        var d = ThisDate(a);
+        double t0 = d.Time; // read before any argument coercion
+        Span<double> given = stackalloc double[3];
+        int count = Math.Max(1, Math.Min(a.Length, 3 - first));
+        for (int i = 0; i < count; i++) given[i] = Operations.ToNumber(realm, a[i]);
+        double t;
+        if (double.IsNaN(t0))
         {
-            var (local, first) = ((bool, int))a.Callee.State!;
-            var realm = a.Realm;
-            var d = ThisDate(a);
-            double t0 = d.Time; // read before any argument coercion
-            var given = new double[4];
-            int count = Math.Max(1, Math.Min(a.Length, 4 - first));
-            for (int i = 0; i < count; i++) given[i] = Operations.ToNumber(realm, a[i]);
-            if (double.IsNaN(t0)) return JsValue.NaN;
-            double t = local ? LocalTime(realm, t0) : t0;
-            var parts = new[] { HourFromTime(t), MinFromTime(t), SecFromTime(t), MsFromTime(t) };
-            for (int i = 0; i < count; i++) parts[first + i] = given[i];
-            double nd = MakeDate(Day(t), MakeTime(parts[0], parts[1], parts[2], parts[3]));
-            d.Time = TimeClip(local ? Utc(realm, nd) : nd);
-            return new JsValue(d.Time);
-        });
-        fn.State = (local, first);
-    }
-
-    private static void DateSetter(Realm r, JsObject proto, string name, int length, bool local, int first)
-    {
-        var fn = r.MethodEager(proto, name, length, static (in NativeArgs a) =>
-        {
-            var (local, first) = ((bool, int))a.Callee.State!;
-            var realm = a.Realm;
-            var d = ThisDate(a);
-            double t0 = d.Time; // read before any argument coercion
-            var given = new double[3];
-            int count = Math.Max(1, Math.Min(a.Length, 3 - first));
-            for (int i = 0; i < count; i++) given[i] = Operations.ToNumber(realm, a[i]);
-            double t;
-            if (double.IsNaN(t0))
-            {
-                if (first != 0) return JsValue.NaN;
-                t = 0; // setFullYear on an invalid date starts from +0
-            }
-            else t = local ? LocalTime(realm, t0) : t0;
-            var parts = new[] { YearFromTime(t), MonthFromTime(t), DateFromTime(t) };
-            for (int i = 0; i < count; i++) parts[first + i] = given[i];
-            double nd = MakeDate(MakeDay(parts[0], parts[1], parts[2]), TimeWithinDay(t));
-            d.Time = TimeClip(local ? Utc(realm, nd) : nd);
-            return new JsValue(d.Time);
-        });
-        fn.State = (local, first);
+            if (first != 0) return JsValue.NaN;
+            t = 0; // setFullYear on an invalid date starts from +0
+        }
+        else t = local ? LocalTime(realm, t0) : t0;
+        Span<double> parts = stackalloc double[3] { YearFromTime(t), MonthFromTime(t), DateFromTime(t) };
+        for (int i = 0; i < count; i++) parts[first + i] = given[i];
+        double nd = MakeDate(MakeDay(parts[0], parts[1], parts[2]), TimeWithinDay(t));
+        d.Time = TimeClip(local ? Utc(realm, nd) : nd);
+        return new JsValue(d.Time);
     }
 
     private static double FromComponents(Realm realm, in NativeArgs a)

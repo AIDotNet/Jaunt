@@ -337,6 +337,12 @@ internal sealed partial class CodeGen
                 return LoadIdentifier(id, dst);
             case ThisExpression:
             {
+                if (_thisReg >= 0)
+                {
+                    if (dst < 0) return _thisReg;
+                    _fb.Emit(Op.Mov, dst, _thisReg);
+                    return dst;
+                }
                 int d = Dst(dst);
                 _fb.Emit(Op.LoadThis, d);
                 return d;
@@ -635,6 +641,23 @@ internal sealed partial class CodeGen
     private int ObjectLiteral(ObjectExpression oe, int dst)
     {
         int d = Dst(dst);
+        int propCount = oe.Properties.Count;
+        // Pure static distinct-key data literal (1..8 properties): evaluate values into a contiguous register window
+        // and construct the object directly at its final cached Shape in one opcode.
+        if (propCount is >= 1 and <= 8 && TryGetStaticLiteralKeys(oe, out var staticKeys))
+        {
+            int m = Mark;
+            int valStart = _fb.NextReg;
+            for (int i = 0; i < propCount; i++) Temp();
+            for (int i = 0; i < propCount; i++)
+            {
+                var prop = (Property)oe.Properties[i];
+                Expr((Expression)prop.Value, valStart + i, staticKeys[i]);
+            }
+            _fb.Emit(Op.NewObjectLiteral, d, _fb.AddObject(staticKeys), _fb.NewIc(), valStart, propCount);
+            ResetTo(m);
+            return d;
+        }
         // slots to start with, up to the first spread: an empty target takes a copy of the source's slots instead
         int leading = 0;
         foreach (var p in oe.Properties) { if (p is SpreadElement) break; leading++; }
@@ -701,6 +724,41 @@ internal sealed partial class CodeGen
             ResetTo(m);
         }
         return d;
+    }
+
+    private static bool TryGetStaticLiteralKeys(ObjectExpression oe, out string[] keys)
+    {
+        int n = oe.Properties.Count;
+        for (int i = 0; i < n; i++)
+        {
+            if (oe.Properties[i] is not Property prop || prop.Computed || prop.Method || prop.Kind != PropertyKind.Init)
+            {
+                keys = null!;
+                return false;
+            }
+            string? name = PropertyKeyName(prop.Key);
+            if (name == null || (name == "__proto__" && !prop.Shorthand))
+            {
+                keys = null!;
+                return false;
+            }
+        }
+        var arr = new string[n];
+        for (int i = 0; i < n; i++)
+        {
+            string name = PropertyKeyName(((Property)oe.Properties[i]).Key)!;
+            for (int j = 0; j < i; j++)
+            {
+                if (string.Equals(arr[j], name, StringComparison.Ordinal))
+                {
+                    keys = null!;
+                    return false;
+                }
+            }
+            arr[i] = name;
+        }
+        keys = arr;
+        return true;
     }
 
     private static string? PropertyKeyName(Node key) => key switch
@@ -1011,6 +1069,7 @@ internal sealed partial class CodeGen
     /// </summary>
     private bool TryDirectMemberBase(Expression objExpr, Expression? keyExpr, bool requireConst, out int reg)
     {
+        if (objExpr is ThisExpression && _thisReg >= 0) { reg = _thisReg; return true; }
         reg = -1;
         if (objExpr is not Identifier id) return false;
         var res = ResolvedRef.Get(id);

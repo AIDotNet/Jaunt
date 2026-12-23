@@ -828,6 +828,31 @@ internal sealed partial class Vm
 
     // ------------------------------------------------------------------ object literal / class helpers
 
+    /// <summary>Cold path for <see cref="Op.NewObjectLiteral"/>: resolves and caches the final shared Shape for a static literal.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue NewObjectLiteralSlow(Frame f, int keysObjIdx, ref IcEntry ic, int valStart, int count)
+    {
+        var keys = (string[])f.T.Objects[keysObjIdx];
+        var realm = Realm;
+        Shape? shape = realm.ObjectRootShape;
+        for (int i = 0; i < count && shape != null; i++)
+            shape = shape.AddProperty(new PropertyKey(keys[i]), PropFlags.Default);
+        var regs = f.Regs;
+        int srcBase = f.Base + valStart;
+        if (shape != null)
+        {
+            ic.Target = shape;
+            var slots = new JsValue[count];
+            for (int i = 0; i < count; i++) JsValue.Store(ref slots[i], regs[srcBase + i]);
+            var obj = new JsObject(realm, shape, slots);
+            realm.ChargeProperties(count);
+            return JsValue.FromObject(obj);
+        }
+        var fallback = new JsObject(realm, realm.ObjectRootShape, count);
+        for (int i = 0; i < count; i++) fallback.AddOwnProperty(new PropertyKey(keys[i]), regs[srcBase + i], PropFlags.Default);
+        return JsValue.FromObject(fallback);
+    }
+
     /// <summary>
     /// A property with a constant key in an object literal, cached per site as shape → next shape. The object can't be observed
     /// before the literal is complete, so nothing but the layout (a key seen before, a __proto__ or spread earlier) has a say.

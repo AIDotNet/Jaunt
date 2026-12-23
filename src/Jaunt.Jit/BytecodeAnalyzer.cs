@@ -190,6 +190,7 @@ internal sealed class BytecodeAnalysis
                 case Op.CallSpread1:
                 case Op.CallSpread2:
                 case Op.NewObject:
+                case Op.NewObjectLiteral:
                 case Op.NewArray:
                 case Op.DefineProp:
                 case Op.DefinePropK:
@@ -589,6 +590,11 @@ internal sealed class BytecodeAnalysis
             case Op.Closure:
                 W(code[pc + 1]);
                 nonNum[code[pc + 1]] = true;
+                break;
+            case Op.NewObjectLiteral:
+                W(code[pc + 1]);
+                nonNum[code[pc + 1]] = true;
+                for (int i = 0; i < code[pc + 5]; i++) R(code[pc + 4] + i);
                 break;
             case Op.ArrayPush:
                 R(code[pc + 1]); nonNum[code[pc + 1]] = true;
@@ -1228,6 +1234,10 @@ internal sealed class BytecodeAnalysis
             case Op.DestructArray:
                 use(code[pc + 1]);
                 for (int i = 0; i < code[pc + 3]; i++) def(code[pc + 2] + i);
+                break;
+            case Op.NewObjectLiteral:
+                for (int i = 0; i < code[pc + 5]; i++) use(code[pc + 4] + i);
+                def(code[pc + 1]);
                 break;
             default:
             {

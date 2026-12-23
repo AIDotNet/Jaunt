@@ -57,6 +57,25 @@ internal static class NumberFormatting
         sb.Append(FormatShortest(d));
     }
 
+    /// <summary>Formats ECMAScript <c>Number::toString</c> for finite <paramref name="d"/> directly into UTF-8 <paramref name="dst"/> (caller provides at least 32 bytes).</summary>
+    public static int FormatFiniteUtf8(double d, Span<byte> dst)
+    {
+        if (d == 0) { dst[0] = (byte)'0'; return 1; }
+        double abs = Math.Abs(d);
+        if (d == Math.Floor(d) && abs < 1e15)
+        {
+            if (((long)d).TryFormat(dst, out int len, default, CultureInfo.InvariantCulture))
+                return len;
+        }
+        if (abs >= 1e-4 && abs < 1e15)
+        {
+            if (d.TryFormat(dst, out int len, "R", CultureInfo.InvariantCulture))
+                return len;
+        }
+        var s = FormatShortest(d);
+        return Encoding.ASCII.GetBytes(s, dst);
+    }
+
     private static string FormatShortest(double d)
     {
         var sb = new StringBuilder();

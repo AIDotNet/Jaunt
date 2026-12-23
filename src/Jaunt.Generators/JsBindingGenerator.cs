@@ -174,12 +174,14 @@ public sealed class JsBindingGenerator : IIncrementalGenerator
             case SpecialType.System_Int32: return "global::Jaunt.JsTypeInfo.Int32";
             case SpecialType.System_Int64: return "global::Jaunt.JsTypeInfo.Int64";
             case SpecialType.System_Double: return "global::Jaunt.JsTypeInfo.Double";
+            case SpecialType.System_Single: return "global::Jaunt.JsTypeInfo.Single";
             case SpecialType.System_Boolean: return "global::Jaunt.JsTypeInfo.Boolean";
         }
         string display = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         if (display == "global::System.DateTimeOffset") return "global::Jaunt.JsTypeInfo.IsoDateTime";
         if (type is IArrayTypeSymbol at && at.Rank == 1)
         {
+            if (at.ElementType.SpecialType == SpecialType.System_Byte) return "global::Jaunt.JsTypeInfo.Bytes";
             var inner = InfoFor(at.ElementType, known, out _);
             return inner == null ? null : "global::Jaunt.JsTypeInfo.Array(" + inner + ")";
         }

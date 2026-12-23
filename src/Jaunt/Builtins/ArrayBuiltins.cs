@@ -1024,6 +1024,28 @@ internal static class ArrayBuiltins
         if (fast == null) args[2] = self;
         for (long i = 0; i < len; i++)
         {
+            if (vm._jit != null && fast != null && fast.Feedback.JitFastEntry != null && (kind != 1 || mapFast) && o is JsArray jarr && jarr.Dense)
+            {
+                if (kind == 2)
+                {
+                    if (sink.TryPrepareDirectBuffer(out var buf, out int cnt, out int lim))
+                    {
+                        bool done = vm.TryRunJitArrayIterate(jarr, fast, ref i, len, kind, null, buf, ref cnt, lim, out bool early, out var earlyRes);
+                        sink.CommitDirectCount(cnt);
+                        if (early) return earlyRes;
+                        if (done || i >= len) break;
+                        if (cnt == lim) { i--; continue; }
+                    }
+                }
+                else
+                {
+                    var outItems = kind == 1 ? Unsafe.As<JsArray>(result!).Items : null;
+                    int dummy = 0;
+                    bool done = vm.TryRunJitArrayIterate(jarr, fast, ref i, len, kind, outItems, null, ref dummy, 0, out bool early, out var earlyRes);
+                    if (early) return earlyRes;
+                    if (done || i >= len) break;
+                }
+            }
             vm.Tick();
             JsValue v;
             if (o is JsArray arr && arr.TryGetElement((uint)i, out v))
@@ -1152,6 +1174,11 @@ internal static class ArrayBuiltins
         if (args != null) args[3] = self;
         for (; k < len; k++)
         {
+            if (vm._jit != null && fast != null && fast.Feedback.JitFastEntry != null && o is JsArray jarr && jarr.Dense)
+            {
+                if (vm.TryRunJitArrayReduce(jarr, fast, ref k, len, right, ref acc)) break;
+                if (k >= len) break;
+            }
             vm.Tick();
             long i = right ? len - 1 - k : k;
             JsValue v;

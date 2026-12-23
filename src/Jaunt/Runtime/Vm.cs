@@ -718,11 +718,49 @@ internal sealed partial class Vm
 
     private Frame PushConstructFrame(JsClosure c, JsValue[] callerRegs, int argStart, int argc, JsValue thisValue, JsValue newTarget)
     {
+        var t = c.Template;
+        int count = t.RegisterCount;
+        int end = argStart + count;
+        if (Sp < _spLimit
+            && (t.Flags & FunctionFlags.NeedsArgsArray) == 0
+            && ReferenceEquals(callerRegs, _chunk)
+            && end <= callerRegs.Length
+            && ReferenceEquals(Realm, c.Realm)
+            && !c.HasRareParts
+            && !_poisonRegisters)
+        {
+            var f = RentFrame();
+            f.SavedTop = _top;
+            f.Base = argStart;
+            _top = end;
+            if (end > _hwm) NoteHighWater(end);
+            if (!ReferenceEquals(f.Regs, callerRegs)) f.Regs = callerRegs;
+            int n = argc < t.ParamCount ? argc : t.ParamCount;
+            int initEnd = t.InitUndefEnd < 0 ? count : t.InitUndefEnd;
+            for (int i = n; i < initEnd; i++) callerRegs[argStart + i] = default;
+            if (!ReferenceEquals(f.Callee, c))
+            {
+                f.Callee = c;
+                var fb = c.Feedback;
+                if (!ReferenceEquals(f.Feedback, fb)) f.Feedback = fb;
+            }
+            f.Pc = 0;
+            var env = c.Env;
+            if (!ReferenceEquals(f.Env, env)) f.Env = env;
+            f.EnvDepth = 0;
+            f.Suspend = SuspendKind.None;
+            if (!ReferenceEquals(f.NewTarget.Ref, newTarget.Ref)) f.NewTarget = newTarget;
+            if (f.ThisBox != null) f.ThisBox = null;
+            if (!ReferenceEquals(f.This.Ref, thisValue.Ref) || f.This.Bits != thisValue.Bits) f.This = thisValue;
+            f.Flags = FrameFlags.Construct;
+            Sp++;
+            return f;
+        }
         if (Depth + 1 > MaxDepth) StackOverflowFrame();
-        var f = RentFrame();
-        BindCallWindow(f, c.Template, callerRegs, argStart, argc);
-        SetupFrame(f, c, thisValue, newTarget, FrameFlags.Construct);
-        return f;
+        var slow = RentFrame();
+        BindCallWindow(slow, t, callerRegs, argStart, argc);
+        SetupFrame(slow, c, thisValue, newTarget, FrameFlags.Construct);
+        return slow;
     }
 
     /// <summary>
@@ -1407,7 +1445,10 @@ internal sealed partial class Vm
         var fb = c.Feedback;
         int slots = fb.InstanceSlots;
         fb.InstanceSlots = 0;
-        return new JsObject(realm, realm.RootShapeFor(proto), slots);
+        Shape root;
+        if (ReferenceEquals(fb.ConstructProto, proto) && fb.ConstructRootShape is { } cached) root = cached;
+        else { root = realm.RootShapeFor(proto); fb.ConstructProto = proto; fb.ConstructRootShape = root; }
+        return new JsObject(realm, root, slots);
     }
 
     // ------------------------------------------------------------------ closures

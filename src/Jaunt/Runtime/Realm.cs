@@ -31,6 +31,7 @@ internal sealed partial class Realm
     private JsObject? _stringPrototype;
     public JsObject StringPrototype { get => _stringPrototype ?? Ensure(IntrinsicGroup.String)._stringPrototype!; set => _stringPrototype = value; }
     public JsObject[]? TypedArrayConstructors;
+    public JsObject[]? TypedArrayPrototypes;
     public JsObject? IteratorConstructor;
     public JsObject? ArrayBufferConstructor;
     public JsObject? RegExpConstructor;
@@ -133,6 +134,12 @@ internal sealed partial class Realm
     public JsObject ArrayBufferPrototype { get => _arrayBufferPrototype ?? Ensure(IntrinsicGroup.TypedArray)._arrayBufferPrototype!; set => _arrayBufferPrototype = value; }
     private JsObject? _uint8ArrayPrototype;
     public JsObject Uint8ArrayPrototype { get => _uint8ArrayPrototype ?? Ensure(IntrinsicGroup.TypedArray)._uint8ArrayPrototype!; set => _uint8ArrayPrototype = value; }
+    internal JsObject TypedArrayPrototypeFor(TypedKind kind)
+    {
+        var arr = TypedArrayPrototypes;
+        if (arr == null) { Ensure(IntrinsicGroup.TypedArray); arr = TypedArrayPrototypes!; }
+        return arr[(int)kind];
+    }
     private JsBuiltin? _arrayProtoValues;
     public JsBuiltin ArrayProtoValues { get => _arrayProtoValues ?? Ensure(IntrinsicGroup.Array)._arrayProtoValues!; set => _arrayProtoValues = value; }
     private JsBuiltin? _arrayIteratorNext;

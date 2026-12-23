@@ -93,12 +93,14 @@ internal static class IlMeta
     public static readonly FieldInfo JsObject_IsPrototypeObject = F(typeof(JsObject), nameof(JsObject.IsPrototypeObject));
     public static readonly FieldInfo JsObject_ElementKind = F(typeof(JsObject), nameof(JsObject.ElementKind));
     public static readonly ConstructorInfo JsObject_CtorShapeCap = C(typeof(JsObject), typeof(Realm), typeof(Shape), typeof(int));
+    public static readonly ConstructorInfo JsObject_CtorShapeSlots = C(typeof(JsObject), typeof(Realm), typeof(Shape), typeof(JsValue[]));
 
     public static readonly FieldInfo JsArray_Items = F(typeof(JsArray), nameof(JsArray.Items));
     public static readonly FieldInfo JsArray_Length = F(typeof(JsArray), nameof(JsArray.Length));
     public static readonly FieldInfo JsArray_Dense = F(typeof(JsArray), nameof(JsArray.Dense));
     public static readonly FieldInfo JsArray_LengthWritable = F(typeof(JsArray), nameof(JsArray.LengthWritable));
     public static readonly MethodInfo JsArray_Push = M(typeof(JsArray), nameof(JsArray.Push), typeof(JsValue));
+    public static readonly MethodInfo JsArray_TryGetElement = M(typeof(JsArray), nameof(JsArray.TryGetElement), typeof(uint), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo JsArray_ProtoChainMayHaveIndices = M(typeof(JsArray), nameof(JsArray.ProtoChainMayHaveIndices), typeof(JsObject));
     public static readonly MethodInfo JsObject_GetProto = M(typeof(JsObject), "get_" + nameof(JsObject.Proto));
 
@@ -145,6 +147,7 @@ internal static class IlMeta
     public static readonly MethodInfo Math_Exp = M(typeof(Math), nameof(Math.Exp), typeof(double));
     public static readonly MethodInfo Math_Atan2 = M(typeof(Math), nameof(Math.Atan2), typeof(double), typeof(double));
     public static readonly MethodInfo Realm_ChargeProperty = M(typeof(Realm), nameof(Realm.ChargeProperty));
+    public static readonly MethodInfo Realm_ChargeProperties = M(typeof(Realm), nameof(Realm.ChargeProperties), typeof(int));
 
     // ---- Vm JIT bridge helpers
     public static readonly MethodInfo Vm_Checkpoint = M(typeof(Vm), nameof(Vm.Checkpoint));
@@ -210,6 +213,7 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitToPropertyKeyChk = M(typeof(Vm), nameof(Vm.JitToPropertyKeyChk), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
 
     public static readonly MethodInfo Vm_JitNewObject = M(typeof(Vm), nameof(Vm.JitNewObject), typeof(int));
+    public static readonly MethodInfo Vm_JitNewObjectLiteral = M(typeof(Vm), nameof(Vm.JitNewObjectLiteral), typeof(Frame), typeof(int), typeof(IcEntry).MakeByRefType(), typeof(int), typeof(int));
     public static readonly MethodInfo Vm_JitNewArray = M(typeof(Vm), nameof(Vm.JitNewArray), typeof(int));
     public static readonly MethodInfo Vm_JitClosure = M(typeof(Vm), nameof(Vm.JitClosure), typeof(Frame), typeof(int));
     public static readonly MethodInfo Vm_JitPrivateGet = M(typeof(Vm), nameof(Vm.JitPrivateGet), typeof(JsValue).MakeByRefType(), typeof(JsPrivateName));

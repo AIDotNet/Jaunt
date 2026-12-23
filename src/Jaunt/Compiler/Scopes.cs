@@ -150,6 +150,7 @@ internal sealed class FunctionInfo
     public Binding? ArgumentsBinding;
     public Binding? FuncNameBinding;
     public bool UsesThis;
+    public int ThisCount;
     public bool UsesArguments;
     public bool HasSuperCall;
     public bool ContainsAwait;
@@ -1260,7 +1261,7 @@ internal sealed class ScopeAnalyzer
         {
             case Identifier id: Resolve(id); break;
             case Literal: break;
-            case ThisExpression: _func.UsesThis = true; break;
+            case ThisExpression: _func.UsesThis = true; _func.ThisCount++; break;
             case Super: break;
             case TemplateLiteral tl: foreach (var e in tl.Expressions) VisitExpression(e); break;
             case TaggedTemplateExpression tt: MarkNotRead(tt.Tag); VisitExpression(tt.Tag); foreach (var e in tt.Quasi.Expressions) VisitExpression(e); break;

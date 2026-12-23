@@ -1,6 +1,7 @@
 <Project>
   <PropertyGroup>
     <LangVersion>14.0</LangVersion>
+    <LangVersion Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">15.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>

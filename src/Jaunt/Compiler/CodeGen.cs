@@ -52,6 +52,7 @@ internal sealed partial class CodeGen
     /// <summary>Nesting of try blocks that have a catch clause (a tail call there would escape the handler).</summary>
     private int _tryCatchDepth;
     private int _optionalExit = -1;
+    private int _thisReg = -1;
     private FunctionTemplate _template = null!;
     private int _depth;
     private readonly int _maxDepth;
@@ -176,6 +177,7 @@ internal sealed partial class CodeGen
         _tryCatchDepth = 0;
         _completionReg = -1;
         _optionalExit = -1;
+        _thisReg = -1;
         _inParams = false;
     }
 
@@ -193,7 +195,7 @@ internal sealed partial class CodeGen
     /// <summary>Compiles a nested function and returns its index in the current function's table.</summary>
     private int CompileNestedFunction(Node fnNode, string name, FunctionFlags extra = 0, int sourceStart = -1)
     {
-        var saved = (_fb, _func, _scope, _control, _envDepth, _completionReg, _optionalExit, _template, _tryCatchDepth);
+        var saved = (_fb, _func, _scope, _control, _envDepth, _completionReg, _optionalExit, _thisReg, _template, _tryCatchDepth);
         bool savedInParams = _inParams;
         // loop-hoisted constant registers belong to the enclosing function's register file
         var savedConsts = (_loopConsts, _loopStringConsts);
@@ -202,7 +204,7 @@ internal sealed partial class CodeGen
         (_loopConsts, _loopStringConsts) = savedConsts;
         _inParams = savedInParams;
         if (sourceStart >= 0 && sourceStart < t.SourceStart) t.SourceStart = sourceStart;
-        (_fb, _func, _scope, _control, _envDepth, _completionReg, _optionalExit, _template, _tryCatchDepth) = saved;
+        (_fb, _func, _scope, _control, _envDepth, _completionReg, _optionalExit, _thisReg, _template, _tryCatchDepth) = saved;
         return _fb.AddFunction(t);
     }
 
@@ -267,6 +269,12 @@ internal sealed partial class CodeGen
         AssignFunctionScopeStorage(scope, simple);
         t.InitUndefEnd = _fb.NextReg;
         _scope = scope;
+        // Cache immutable `this` in a dedicated register when read multiple times in a non-derived, non-arrow, non-generator function.
+        if (fi.ThisCount >= 2 && (t.Flags & (FunctionFlags.Derived | FunctionFlags.Arrow | FunctionFlags.Generator)) == 0)
+        {
+            _thisReg = _fb.AllocReg();
+            _fb.Emit(Op.LoadThis, _thisReg);
+        }
         if (scope.HasEnv)
         {
             EmitPushEnv(scope);

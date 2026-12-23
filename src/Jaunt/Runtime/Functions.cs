@@ -131,6 +131,9 @@ internal sealed class Feedback
     public readonly JsValue[] Constants;
     /// <summary>For a constructor: the slot count to give the next instance, learned from the last one finished and taken by the next one (at most <see cref="Vm.MaxInstanceSlots"/>).</summary>
     public int InstanceSlots;
+    /// <summary>Cached prototype → root shape for repeated <c>new</c> calls on this constructor.</summary>
+    internal JsObject? ConstructProto;
+    internal Shape? ConstructRootShape;
     /// <summary>"length" and "name" of the closures of a function with no "prototype", shared while none has redefined them (see <see cref="JsClosure"/>).</summary>
     public JsValue[]? SharedClosureSlots;
     /// <summary>Per-realm invocation/loop hotness counter used by an attached <see cref="IJsJitRuntime"/>.</summary>

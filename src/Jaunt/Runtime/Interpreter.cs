@@ -484,6 +484,27 @@ internal sealed partial class Vm
                             Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = JsValue.FromObject(new JsObject(Realm, Realm.ObjectRootShape, Unsafe.Add(ref ip, 2)));
                             ip = ref Unsafe.Add(ref ip, 3);
                             continue;
+                        case Op.NewObjectLiteral:
+                        {
+                            ref var ic = ref f.Feedback.Ics[Unsafe.Add(ref ip, 3)];
+                            var shape = Unsafe.As<Shape>(ic.Target);
+                            if (shape != null)
+                            {
+                                int count = Unsafe.Add(ref ip, 5);
+                                var slots = new JsValue[count];
+                                ref JsValue src = ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 4));
+                                for (int i = 0; i < count; i++) JsValue.Store(ref slots[i], Unsafe.Add(ref src, i));
+                                var obj = new JsObject(Realm, shape, slots);
+                                Realm.ChargeProperties(count);
+                                Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = JsValue.FromObject(obj);
+                                ip = ref Unsafe.Add(ref ip, 6);
+                                continue;
+                            }
+                            f.Pc = PcAt(ref code0, ref ip) + 1;
+                            Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = NewObjectLiteralSlow(f, Unsafe.Add(ref ip, 2), ref ic, Unsafe.Add(ref ip, 4), Unsafe.Add(ref ip, 5));
+                            ip = ref Unsafe.Add(ref ip, 6);
+                            continue;
+                        }
                         case Op.NewArray:
                             f.Pc = PcAt(ref code0, ref ip) + 1;
                             Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = NewArrayValue(Unsafe.Add(ref ip, 2));
@@ -1173,7 +1194,7 @@ internal sealed partial class Vm
                                 if (idx64 < arr.Length)
                                 {
                                     uint idx = (uint)idx64;
-                                    if (arr.TryGetDense(idx, out var ev))
+                                    if (arr.TryGetElement(idx, out var ev))
                                     {
                                         JsValue.Store(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), ev);
                                         Unsafe.AsRef(in itv.Bits) = idx64 + 1;
@@ -1380,6 +1401,27 @@ internal sealed partial class Vm
             int ret = f.RetIndex;
             if (flags == FrameFlags.None)
             {
+                _top = f.SavedTop;
+                int d = Sp - 1;
+                Sp = d;
+                f = _frames[d - 1]!;
+            }
+            else if (flags == FrameFlags.Construct)
+            {
+                if (result.IsNotObject)
+                {
+                    ref readonly var self = ref f.This;
+                    if (self.IsObject && f.ThisBox == null && (result.IsUndefined || !f.Callee.IsDerived))
+                    {
+                        LearnInstanceSlots(f, self);
+                        result = self;
+                    }
+                    else
+                    {
+                        result = ConstructReturnValue(f, result);
+                        if (result.IsEmpty) { f = ConstructReturnThrow(f); goto Reload; }
+                    }
+                }
                 _top = f.SavedTop;
                 int d = Sp - 1;
                 Sp = d;
@@ -1716,9 +1758,67 @@ internal sealed partial class Vm
             && (f.Flags & (FrameFlags.Construct | FrameFlags.Coroutine | FrameFlags.OwnsRegs | FrameFlags.CallbackLoop)) == 0)
         {
             if (--_ticks <= 0) Checkpoint();
+            int nargs = targs.Length;
+            var t = tc.Template;
+            int newEnd = f.Base + t.RegisterCount;
+            // Fast path: reuse current frame in place (no PopFrame/PushFrame/_tailArgs, keeps FrameFlags.None for fast return!)
+            if ((t.Flags & FunctionFlags.NeedsArgsArray) == 0
+                && ReferenceEquals(regs, _chunk)
+                && newEnd <= _chunk.Length
+                && ReferenceEquals(Realm, tc.Realm)
+                && (f.Flags & FrameFlags.RealmSwitch) == 0
+                && !_poisonRegisters
+                && nargs <= 4)
+            {
+                int n = nargs < t.ParamCount ? nargs : t.ParamCount;
+                JsValue a0 = n > 0 ? targs[0] : default;
+                JsValue a1 = n > 1 ? targs[1] : default;
+                JsValue a2 = n > 2 ? targs[2] : default;
+                JsValue a3 = n > 3 ? targs[3] : default;
+                _top = newEnd;
+                if (newEnd > _hwm) NoteHighWater(newEnd);
+                if (n > 0)
+                {
+                    JsValue.Store(ref regs[bp], a0);
+                    if (n > 1)
+                    {
+                        JsValue.Store(ref regs[bp + 1], a1);
+                        if (n > 2)
+                        {
+                            JsValue.Store(ref regs[bp + 2], a2);
+                            if (n > 3) JsValue.Store(ref regs[bp + 3], a3);
+                        }
+                    }
+                }
+                int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+                for (int i = n; i < initEnd; i++) regs[bp + i] = default;
+                if (f.Args != null) f.Args = null;
+                if (!ReferenceEquals(f.Callee, tc))
+                {
+                    f.Callee = tc;
+                    var fb = tc.Feedback;
+                    if (!ReferenceEquals(f.Feedback, fb)) f.Feedback = fb;
+                }
+                f.Pc = 0;
+                var env = tc.Env;
+                if (!ReferenceEquals(f.Env, env)) f.Env = env;
+                f.EnvDepth = 0;
+                f.Suspend = SuspendKind.None;
+                if (tc.HasRareParts || f.ThisBox != null) BindRareParts(f, tc);
+                if ((t.Flags & FunctionFlags.Arrow) != 0)
+                {
+                    ref readonly var bt = ref tc.BoundThis;
+                    if (!ReferenceEquals(f.This.Ref, bt.Ref) || f.This.Bits != bt.Bits) f.This = bt;
+                }
+                else if ((t.Flags & FunctionFlags.Strict) != 0 || thisV.IsObject)
+                {
+                    if (!ReferenceEquals(f.This.Ref, thisV.Ref) || f.This.Bits != thisV.Bits) f.This = thisV;
+                }
+                else f.This = CoerceSloppyThis(tc.Realm, thisV);
+                return f;
+            }
             // the arguments live in the registers being released: stage them in a reusable buffer
             // (no user code runs between the copy and PushFrame)
-            int nargs = targs.Length;
             if (_tailArgs.Length < nargs) _tailArgs = new JsValue[Math.Max(nargs, _tailArgs.Length * 2)];
             targs.CopyTo(_tailArgs);
             bool wasEntry = (f.Flags & FrameFlags.Entry) != 0;

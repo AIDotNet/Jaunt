@@ -173,23 +173,26 @@ public sealed class JsExecution : IDisposable, IAsyncDisposable
         finally { Exit(); }
     }
 
-    /// <summary>Parses UTF-8 JSON. The engine takes its own copy; the caller may reuse the buffer afterwards.</summary>
+    /// <summary>Parses UTF-8 JSON directly without intermediate UTF-16 string transcoding. The engine takes its own copy; the caller may reuse the buffer afterwards.</summary>
     public JsValue ParseJson(ReadOnlySpan<byte> utf8Json)
     {
-        string text;
-        try { text = new UTF8Encoding(false, true).GetString(utf8Json); }
-        catch (DecoderFallbackException) { throw new JsConversionException("$", "Input is not valid UTF-8"); }
-        return ParseJson(text);
+        Enter();
+        try { return JsonUtf8.Parse(_engine.Realm, utf8Json, maxDepth: 512); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
     }
 
     /// <summary>
-    /// Serializes with <c>JSON.stringify</c> semantics (toJSON/getters run inside this scope's budget) into an
-    /// independent UTF-8 array. Values without a JSON representation (e.g. undefined) are an error.
+    /// Serializes with <c>JSON.stringify</c> semantics (toJSON/getters run inside this scope's budget) directly into an
+    /// independent UTF-8 array without intermediate UTF-16 string allocation. Values without a JSON representation (e.g. undefined) are an error.
     /// </summary>
     public byte[] ToJsonUtf8(JsValue value)
     {
-        var s = ToJsonString(value);
-        return Encoding.UTF8.GetBytes(s);
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try { return JsonUtf8.ToUtf8Bytes(_engine.Realm, value, _root.MaxOutputBytes); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
     }
 
     /// <summary>Serializes with <c>JSON.stringify</c> semantics to a string.</summary>
@@ -212,12 +215,122 @@ public sealed class JsExecution : IDisposable, IAsyncDisposable
         finally { Exit(); }
     }
 
-    /// <summary>Writes JSON to a buffer writer. On failure the writer may contain partial output.</summary>
+    /// <summary>Writes UTF-8 JSON directly to a buffer writer without intermediate string or byte[] allocations. On failure the writer may contain partial output.</summary>
     public void WriteJson(JsValue value, IBufferWriter<byte> writer)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        var bytes = ToJsonUtf8(value);
-        writer.Write(bytes);
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try { JsonUtf8.Write(_engine.Realm, value, writer, _root.MaxOutputBytes); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    // ------------------------------------------------------------------ Bulk binary / TypedArray channel
+
+    /// <summary>Creates a JS <c>Uint8Array</c> populated from <paramref name="data"/> in one bulk copy (budgeted).</summary>
+    public JsValue FromBytes(ReadOnlySpan<byte> data)
+    {
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).CreateUint8Array(data); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Creates a JS <c>Float64Array</c> populated from <paramref name="data"/> in one bulk copy (budgeted).</summary>
+    public JsValue FromFloat64Array(ReadOnlySpan<double> data)
+    {
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).CreateFloat64Array(data); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Creates a JS <c>Int32Array</c> populated from <paramref name="data"/> in one bulk copy (budgeted).</summary>
+    public JsValue FromInt32Array(ReadOnlySpan<int> data)
+    {
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).CreateInt32Array(data); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Reads a JS <c>Uint8Array</c> or <c>ArrayBuffer</c> into a new <c>byte[]</c> in one bulk copy.</summary>
+    public byte[] ToBytes(JsValue value)
+    {
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).ReadBytes(value); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Reads a JS <c>Float64Array</c> into a new <c>double[]</c> in one bulk copy.</summary>
+    public double[] ToFloat64Array(JsValue value)
+    {
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).ReadFloat64Array(value); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Reads a JS <c>Int32Array</c> into a new <c>int[]</c> in one bulk copy.</summary>
+    public int[] ToInt32Array(JsValue value)
+    {
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try { return new JsConversionContext(_engine.Realm, _root.MaxOutputBytes).ReadInt32Array(value); }
+        catch (Exception ex) when (ex is not JsConversionException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Copies a JS <c>Float64Array</c> directly into caller-provided <paramref name="destination"/> with zero heap allocation; returns elements copied.</summary>
+    public int CopyFloat64Array(JsValue value, Span<double> destination)
+    {
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try
+        {
+            if (value.Ref is not JsTypedArray ta || ta.Kind != TypedKind.Float64)
+                throw new JsConversionException("$", $"Expected a Float64Array but found {value.TypeName}");
+            if (ta.IsOutOfBounds) throw new JsConversionException("$", "Float64Array is detached or out of bounds");
+            int len = ta.Length;
+            if (destination.Length < len) throw new ArgumentException($"Destination span length {destination.Length} is smaller than Float64Array length {len}.", nameof(destination));
+            var src = ta.Buffer.Data.AsSpan(ta.ByteOffset, len * sizeof(double));
+            if (BitConverter.IsLittleEndian) System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(src).CopyTo(destination);
+            else for (int i = 0; i < len; i++) destination[i] = System.Buffers.Binary.BinaryPrimitives.ReadDoubleLittleEndian(src.Slice(i * 8, 8));
+            return len;
+        }
+        catch (Exception ex) when (ex is not JsConversionException and not ArgumentException) { throw Map(ex); }
+        finally { Exit(); }
+    }
+
+    /// <summary>Copies a JS <c>Uint8Array</c> or <c>ArrayBuffer</c> directly into caller-provided <paramref name="destination"/> with zero heap allocation; returns bytes copied.</summary>
+    public int CopyBytes(JsValue value, Span<byte> destination)
+    {
+        _engine.EnsureOwned(value, nameof(value));
+        Enter();
+        try
+        {
+            ReadOnlySpan<byte> src;
+            if (value.Ref is JsTypedArray ta && ta.Kind is TypedKind.Uint8 or TypedKind.Uint8Clamped or TypedKind.Int8)
+            {
+                if (ta.IsOutOfBounds) throw new JsConversionException("$", "TypedArray is detached or out of bounds");
+                src = ta.Buffer.Data.AsSpan(ta.ByteOffset, ta.Length);
+            }
+            else if (value.Ref is JsArrayBuffer ab)
+            {
+                if (ab.Detached) throw new JsConversionException("$", "ArrayBuffer is detached");
+                src = ab.Data.AsSpan(0, ab.ByteLength);
+            }
+            else throw new JsConversionException("$", $"Expected a Uint8Array or ArrayBuffer but found {value.TypeName}");
+            if (destination.Length < src.Length) throw new ArgumentException($"Destination span length {destination.Length} is smaller than buffer length {src.Length}.", nameof(destination));
+            src.CopyTo(destination);
+            return src.Length;
+        }
+        catch (Exception ex) when (ex is not JsConversionException and not ArgumentException) { throw Map(ex); }
+        finally { Exit(); }
     }
 
     // ------------------------------------------------------------------ DTO channel

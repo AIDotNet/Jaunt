@@ -614,27 +614,15 @@ internal static class TypedArrayBuiltins
             }
             return new JsValue(sb.ToString());
         });
-        foreach (var name in new[] { "keys", "entries" })
-        {
-            var target = r.ArrayPrototype.Get(name);
-            var w = r.MethodEager(taProto, name, ((JsObject)target.Ref!).Get("length").IsNumber ? (int)((JsObject)target.Ref!).Get("length").Num : 0, static (in NativeArgs a) =>
-            {
-                This(a);
-                return a.Realm.Vm.Call((JsValue)a.Callee.State!, a.This, a.Args);
-            });
-            w.State = target;
-        }
+        r.Method(taProto, "keys", 0, static (in NativeArgs a) => JsValue.FromObject(new JsArrayIterator(a.Realm, This(a), 0)));
+        r.Method(taProto, "entries", 0, static (in NativeArgs a) => JsValue.FromObject(new JsArrayIterator(a.Realm, This(a), 2)));
         taProto.DefineHidden("toString", r.ArrayPrototype.Get("toString"));
-        var valuesTarget = r.ArrayPrototype.Get("values");
-        var values = r.MethodEager(taProto, "values", 0, static (in NativeArgs a) =>
-        {
-            This(a);
-            return a.Realm.Vm.Call((JsValue)a.Callee.State!, a.This, a.Args);
-        });
-        values.State = valuesTarget;
+        var values = r.MethodEager(taProto, "values", 0, static (in NativeArgs a) => JsValue.FromObject(new JsArrayIterator(a.Realm, This(a), 1)));
         taProto.AddOwnProperty(JsSymbol.Iterator, JsValue.FromObject(values), PropFlags.Hidden);
         TypedArraySpec.Install(r, ta, taProto);
-        r.TypedArrayConstructors = new JsObject[Enum.GetValues<TypedKind>().Length];
+        int kindCount = Enum.GetValues<TypedKind>().Length;
+        r.TypedArrayConstructors = new JsObject[kindCount];
+        r.TypedArrayPrototypes = new JsObject[kindCount];
 
         foreach (TypedKind kind in Enum.GetValues<TypedKind>())
         {
@@ -705,6 +693,7 @@ internal static class TypedArrayBuiltins
             proto.AddOwnProperty("BYTES_PER_ELEMENT", new JsValue(JsTypedArray.ElementSize(kind)), PropFlags.None);
             r.DefineGlobal(kind + "Array", JsValue.FromObject(ctor));
             r.TypedArrayConstructors[(int)kind] = ctor;
+            r.TypedArrayPrototypes[(int)kind] = proto;
             if (kind == TypedKind.Uint8)
             {
                 r.Uint8ArrayPrototype = proto;
@@ -760,75 +749,91 @@ internal static class TypedArrayBuiltins
             if (v.IsOutOfBounds) throw JsErrors.TypeError(a.Realm, "DataView is out of bounds");
             return new JsValue(v.ByteOffset);
         });
-        foreach (TypedKind kind in Enum.GetValues<TypedKind>())
+        r.Method(proto, "getInt8", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Int8));
+        r.Method(proto, "setInt8", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Int8));
+        r.Method(proto, "getUint8", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint8));
+        r.Method(proto, "setUint8", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint8));
+        r.Method(proto, "getInt16", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Int16));
+        r.Method(proto, "setInt16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Int16));
+        r.Method(proto, "getUint16", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint16));
+        r.Method(proto, "setUint16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint16));
+        r.Method(proto, "getInt32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Int32));
+        r.Method(proto, "setInt32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Int32));
+        r.Method(proto, "getUint32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint32));
+        r.Method(proto, "setUint32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint32));
+        r.Method(proto, "getFloat16", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float16));
+        r.Method(proto, "setFloat16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float16));
+        r.Method(proto, "getFloat32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float32));
+        r.Method(proto, "setFloat32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float32));
+        r.Method(proto, "getFloat64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float64));
+        r.Method(proto, "setFloat64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float64));
+        r.Method(proto, "getBigInt64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.BigInt64));
+        r.Method(proto, "setBigInt64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.BigInt64));
+        r.Method(proto, "getBigUint64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.BigUint64));
+        r.Method(proto, "setBigUint64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.BigUint64));
+    }
+
+    private static JsValue DataViewGet(in NativeArgs a, TypedKind kind)
+    {
+        var realm = a.Realm;
+        var v = View(a);
+        double idx = Operations.ToIntegerOrInfinity(realm, a[0]);
+        if (idx < 0 || idx > 9007199254740991) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
+        bool little = Operations.ToBoolean(a[1]);
+        int size = JsTypedArray.ElementSize(kind);
+        if (v.IsOutOfBounds) throw JsErrors.TypeError(realm, "DataView is out of bounds");
+        if (idx + size > v.ByteLength) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
+        Span<byte> tmp = stackalloc byte[8];
+        v.Buffer.Data.AsSpan(v.ByteOffset + (int)idx, size).CopyTo(tmp);
+        if (!little) tmp.Slice(0, size).Reverse();
+        return kind switch
         {
-            if (kind == TypedKind.Uint8Clamped) continue;
-            var g = r.MethodEager(proto, "get" + kind, 1, static (in NativeArgs a) =>
-            {
-                var realm = a.Realm;
-                var kind = (TypedKind)a.Callee.State!;
-                var v = View(a);
-                double idx = Operations.ToIntegerOrInfinity(realm, a[0]);
-                if (idx < 0 || idx > 9007199254740991) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
-                bool little = Operations.ToBoolean(a[1]);
-                int size = JsTypedArray.ElementSize(kind);
-                if (v.IsOutOfBounds) throw JsErrors.TypeError(realm, "DataView is out of bounds");
-                if (idx + size > v.ByteLength) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
-                Span<byte> tmp = stackalloc byte[8];
-                v.Buffer.Data.AsSpan(v.ByteOffset + (int)idx, size).CopyTo(tmp);
-                if (!little) tmp.Slice(0, size).Reverse();
-                return kind switch
-                {
-                    TypedKind.Int8 => new JsValue((sbyte)tmp[0]),
-                    TypedKind.Uint8 => new JsValue(tmp[0]),
-                    TypedKind.Int16 => new JsValue(BinaryPrimitives.ReadInt16LittleEndian(tmp)),
-                    TypedKind.Uint16 => new JsValue(BinaryPrimitives.ReadUInt16LittleEndian(tmp)),
-                    TypedKind.Int32 => new JsValue(BinaryPrimitives.ReadInt32LittleEndian(tmp)),
-                    TypedKind.Uint32 => new JsValue(BinaryPrimitives.ReadUInt32LittleEndian(tmp)),
-                    TypedKind.Float32 => JsValue.FromExternalDouble(BinaryPrimitives.ReadSingleLittleEndian(tmp)),
-                    TypedKind.Float16 => JsValue.FromExternalDouble((double)BinaryPrimitives.ReadHalfLittleEndian(tmp)),
-                    TypedKind.BigInt64 => JsValue.FromBigInteger(BinaryPrimitives.ReadInt64LittleEndian(tmp)),
-                    TypedKind.BigUint64 => JsValue.FromBigInteger(BinaryPrimitives.ReadUInt64LittleEndian(tmp)),
-                    _ => JsValue.FromExternalDouble(BinaryPrimitives.ReadDoubleLittleEndian(tmp)),
-                };
-            });
-            g.State = kind;
-            var st = r.MethodEager(proto, "set" + kind, 2, static (in NativeArgs a) =>
-            {
-                var realm = a.Realm;
-                var kind = (TypedKind)a.Callee.State!;
-                var v = View(a);
-                if (v.Buffer.Immutable) throw JsErrors.TypeError(realm, "Cannot write to a DataView over an immutable ArrayBuffer");
-                double idx = Operations.ToIntegerOrInfinity(realm, a[0]);
-                if (idx < 0 || idx > 9007199254740991) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
-                bool big = kind is TypedKind.BigInt64 or TypedKind.BigUint64;
-                var bigVal = big ? BigIntOps.ToBigInt(realm, a[1]) : default;
-                double num = big ? 0 : Operations.ToNumber(realm, a[1]);
-                bool little = Operations.ToBoolean(a[2]);
-                int size = JsTypedArray.ElementSize(kind);
-                if (v.IsOutOfBounds) throw JsErrors.TypeError(realm, "DataView is out of bounds");
-                if (idx + size > v.ByteLength) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
-                Span<byte> tmp = stackalloc byte[8];
-                switch (kind)
-                {
-                    case TypedKind.Int8:
-                    case TypedKind.Uint8: tmp[0] = (byte)Operations.DoubleToInt32(num); break;
-                    case TypedKind.Int16:
-                    case TypedKind.Uint16: BinaryPrimitives.WriteUInt16LittleEndian(tmp, (ushort)Operations.DoubleToInt32(num)); break;
-                    case TypedKind.Int32:
-                    case TypedKind.Uint32: BinaryPrimitives.WriteUInt32LittleEndian(tmp, (uint)Operations.DoubleToInt32(num)); break;
-                    case TypedKind.Float32: BinaryPrimitives.WriteSingleLittleEndian(tmp, (float)num); break;
-                    case TypedKind.Float16: BinaryPrimitives.WriteHalfLittleEndian(tmp, (Half)num); break;
-                    case TypedKind.BigInt64:
-                    case TypedKind.BigUint64: BinaryPrimitives.WriteUInt64LittleEndian(tmp, (ulong)(bigVal & ulong.MaxValue)); break;
-                    default: BinaryPrimitives.WriteDoubleLittleEndian(tmp, num); break;
-                }
-                if (!little) tmp.Slice(0, size).Reverse();
-                tmp.Slice(0, size).CopyTo(v.Buffer.Data.AsSpan(v.ByteOffset + (int)idx, size));
-                return JsValue.Undefined;
-            });
-            st.State = kind;
+            TypedKind.Int8 => new JsValue((sbyte)tmp[0]),
+            TypedKind.Uint8 => new JsValue(tmp[0]),
+            TypedKind.Int16 => new JsValue(BinaryPrimitives.ReadInt16LittleEndian(tmp)),
+            TypedKind.Uint16 => new JsValue(BinaryPrimitives.ReadUInt16LittleEndian(tmp)),
+            TypedKind.Int32 => new JsValue(BinaryPrimitives.ReadInt32LittleEndian(tmp)),
+            TypedKind.Uint32 => new JsValue(BinaryPrimitives.ReadUInt32LittleEndian(tmp)),
+            TypedKind.Float32 => JsValue.FromExternalDouble(BinaryPrimitives.ReadSingleLittleEndian(tmp)),
+            TypedKind.Float16 => JsValue.FromExternalDouble((double)BinaryPrimitives.ReadHalfLittleEndian(tmp)),
+            TypedKind.BigInt64 => JsValue.FromBigInteger(BinaryPrimitives.ReadInt64LittleEndian(tmp)),
+            TypedKind.BigUint64 => JsValue.FromBigInteger(BinaryPrimitives.ReadUInt64LittleEndian(tmp)),
+            _ => JsValue.FromExternalDouble(BinaryPrimitives.ReadDoubleLittleEndian(tmp)),
+        };
+    }
+
+    private static JsValue DataViewSet(in NativeArgs a, TypedKind kind)
+    {
+        var realm = a.Realm;
+        var v = View(a);
+        if (v.Buffer.Immutable) throw JsErrors.TypeError(realm, "Cannot write to a DataView over an immutable ArrayBuffer");
+        double idx = Operations.ToIntegerOrInfinity(realm, a[0]);
+        if (idx < 0 || idx > 9007199254740991) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
+        bool big = kind is TypedKind.BigInt64 or TypedKind.BigUint64;
+        var bigVal = big ? BigIntOps.ToBigInt(realm, a[1]) : default;
+        double num = big ? 0 : Operations.ToNumber(realm, a[1]);
+        bool little = Operations.ToBoolean(a[2]);
+        int size = JsTypedArray.ElementSize(kind);
+        if (v.IsOutOfBounds) throw JsErrors.TypeError(realm, "DataView is out of bounds");
+        if (idx + size > v.ByteLength) throw JsErrors.RangeError(realm, "Offset is outside the bounds of the DataView");
+        Span<byte> tmp = stackalloc byte[8];
+        switch (kind)
+        {
+            case TypedKind.Int8:
+            case TypedKind.Uint8: tmp[0] = (byte)Operations.DoubleToInt32(num); break;
+            case TypedKind.Int16:
+            case TypedKind.Uint16: BinaryPrimitives.WriteUInt16LittleEndian(tmp, (ushort)Operations.DoubleToInt32(num)); break;
+            case TypedKind.Int32:
+            case TypedKind.Uint32: BinaryPrimitives.WriteUInt32LittleEndian(tmp, (uint)Operations.DoubleToInt32(num)); break;
+            case TypedKind.Float32: BinaryPrimitives.WriteSingleLittleEndian(tmp, (float)num); break;
+            case TypedKind.Float16: BinaryPrimitives.WriteHalfLittleEndian(tmp, (Half)num); break;
+            case TypedKind.BigInt64:
+            case TypedKind.BigUint64: BinaryPrimitives.WriteUInt64LittleEndian(tmp, (ulong)(bigVal & ulong.MaxValue)); break;
+            default: BinaryPrimitives.WriteDoubleLittleEndian(tmp, num); break;
         }
+        if (!little) tmp.Slice(0, size).Reverse();
+        tmp.Slice(0, size).CopyTo(v.Buffer.Data.AsSpan(v.ByteOffset + (int)idx, size));
+        return JsValue.Undefined;
     }
 
     private static JsDataView View(in NativeArgs a) =>
