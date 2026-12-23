@@ -7,9 +7,11 @@
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/Jaunt.Generators/Jaunt.Generators.csproj" />
+    <Project Path="src/Jaunt.Jit/Jaunt.Jit.csproj" />
     <Project Path="src/Jaunt/Jaunt.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Jaunt.Jit.Tests/Jaunt.Jit.Tests.csproj" />
     <Project Path="tests/Jaunt.Tests/Jaunt.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">

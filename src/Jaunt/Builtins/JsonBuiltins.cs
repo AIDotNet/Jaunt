@@ -176,11 +176,20 @@ internal static class JsonBuiltins
 
     private struct JsonParser
     {
+        private struct JsonTransition
+        {
+            public Shape? Prev;
+            public string? Key;
+            public Shape? Next;
+            public int Slot;
+        }
+
         private readonly Realm _realm;
         private readonly string _s;
         private readonly int _maxDepth;
         public int Pos;
         private string?[]? _keyCache; // small direct-mapped cache: repeated keys are not re-allocated
+        private JsonTransition[]? _transCache; // direct-mapped (Shape, key) -> next Shape for repeated JSON object layouts
 
         public JsonParser(Realm realm, string s, int maxDepth)
         {
@@ -189,6 +198,7 @@ internal static class JsonBuiltins
             _maxDepth = maxDepth;
             Pos = 0;
             _keyCache = null;
+            _transCache = null;
         }
 
         /// <summary>First syntax error seen, with its position; set by <see cref="Fail"/>.</summary>
@@ -290,7 +300,7 @@ internal static class JsonBuiltins
                 SkipWs();
                 var v = ParseValue(depth);
                 entries?.Add(new KeyValuePair<string, JsonParseRecord>(key, LastRecord!));   // duplicate keys: the last one wins (see FindEntry)
-                o.CreateDataProperty(new PropertyKey(key), v);
+                SetParsedProperty(o, key, v);
                 _realm.Vm.Tick();
                 SkipWs();
                 if (Pos >= _s.Length) return Fail("Unexpected end of JSON input");
@@ -302,6 +312,43 @@ internal static class JsonBuiltins
             // fewer own properties than entries: a key was repeated (FindEntry then searches instead of walking in order)
             if (entries != null) _pendingDuplicateKeys = entries.Count != (o.Dict != null ? o.Dict.Count : o.Shape.Count);
             return JsValue.FromObject(o);
+        }
+
+        private void SetParsedProperty(JsObject o, string key, in JsValue v)
+        {
+            if (o.Dict == null)
+            {
+                var prev = o.Shape;
+                var tc = _transCache ??= new JsonTransition[64];
+                int h = (prev.Hash ^ PropertyKey.CheapHash(key)) & 63;
+                ref var e = ref tc[h];
+                if (ReferenceEquals(e.Prev, prev) && ReferenceEquals(e.Key, key))
+                {
+                    int slot = e.Slot;
+                    if (slot >= o.Slots.Length)
+                    {
+                        var grown = new JsValue[o.Slots.Length == 0 ? 4 : o.Slots.Length * 2];
+                        if (o.Slots.Length > 0) Array.Copy(o.Slots, grown, o.Slots.Length);
+                        o.Slots = grown;
+                    }
+                    JsValue.Store(ref o.Slots[slot], v);
+                    o.Shape = e.Next!;
+                    _realm.ChargeProperty();
+                    return;
+                }
+                var pk = new PropertyKey(key);
+                bool appends = !prev.IsUnique && prev.IndexOf(pk) < 0;
+                o.CreateDataProperty(pk, v);
+                if (appends && o.Dict == null && o.Shape.Count == prev.Count + 1)
+                {
+                    e.Prev = prev;
+                    e.Key = key;
+                    e.Next = o.Shape;
+                    e.Slot = prev.Count;
+                }
+                return;
+            }
+            o.CreateDataProperty(new PropertyKey(key), v);
         }
 
         private JsValue ParseArray(int depth)
@@ -633,9 +680,8 @@ internal static class JsonBuiltins
                 case JsTag.Number:
                 {
                     double d = value.Num;
-                    // integers format straight into the builder (no intermediate string)
-                    if (d == Math.Floor(d) && Math.Abs(d) < 1e15 && !(d == 0 && double.IsNegative(d))) Sb.Append((long)d);
-                    else Sb.Append(double.IsFinite(d) ? NumberFormatting.ToString(d) : "null");
+                    if (double.IsFinite(d)) NumberFormatting.AppendFinite(Sb, d);
+                    else Sb.Append("null");
                 }
                     CheckSize();
                     return true;

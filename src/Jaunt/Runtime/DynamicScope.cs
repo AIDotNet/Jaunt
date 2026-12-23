@@ -349,7 +349,6 @@ internal sealed partial class Vm
 
     // ------------------------------------------------------------------ eval
 
-    /// <summary>PerformEval (19.2.1.1). <paramref name="caller"/> is null for indirect eval.</summary>
     // Compiled eval code by source and compile flags: code that evaluates the same string again skips the parser. A template
     // is immutable and holds no realm state, and each evaluation gets its own feedback, so template objects and regular
     // expressions stay per evaluation. Bounded by the total length of the cached sources: over the limit, it starts over.
@@ -370,6 +369,7 @@ internal sealed partial class Vm
         return t;
     }
 
+    /// <summary>PerformEval (19.2.1.1). <paramref name="caller"/> is null for indirect eval.</summary>
     internal JsValue PerformEval(JsValue x, Frame? caller, bool strictCaller, bool allowNewTarget, int flags = 0)
     {
         var realm = Realm;

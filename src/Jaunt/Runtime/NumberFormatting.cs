@@ -35,6 +35,28 @@ internal static class NumberFormatting
         return FormatShortest(d);
     }
 
+    /// <summary>Appends ECMAScript <c>Number::toString</c> for finite <paramref name="d"/> directly into <paramref name="sb"/> without intermediate string allocation on common numbers.</summary>
+    public static void AppendFinite(StringBuilder sb, double d)
+    {
+        if (d == 0) { sb.Append('0'); return; }
+        double abs = Math.Abs(d);
+        if (d == Math.Floor(d) && abs < 1e15)
+        {
+            sb.Append((long)d);
+            return;
+        }
+        if (abs >= 1e-4 && abs < 1e15)
+        {
+            Span<char> buf = stackalloc char[32];
+            if (d.TryFormat(buf, out int len, "R", CultureInfo.InvariantCulture))
+            {
+                sb.Append(buf[..len]);
+                return;
+            }
+        }
+        sb.Append(FormatShortest(d));
+    }
+
     private static string FormatShortest(double d)
     {
         var sb = new StringBuilder();

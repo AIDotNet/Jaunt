@@ -461,8 +461,22 @@ internal sealed partial class Vm
                         }
                         case Op.DefinePropK:
                         {
+                            ref var ic = ref f.Feedback.Ics[Unsafe.Add(ref ip, 4)];
+                            var obj = Unsafe.As<JsObject>(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)).Ref!);
+                            if (ReferenceEquals(obj.Shape, ic.Shape))
+                            {
+                                int slot = ic.Slot;
+                                if ((uint)slot < (uint)obj.Slots.Length)
+                                {
+                                    JsValue.Store(ref obj.Slots[slot], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)));
+                                    obj.Shape = Unsafe.As<Shape>(ic.Target!);
+                                    Realm.ChargeProperty();
+                                    ip = ref Unsafe.Add(ref ip, 5);
+                                    continue;
+                                }
+                            }
                             f.Pc = PcAt(ref code0, ref ip) + 1;
-                            DefineLiteralProp(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), f.K[Unsafe.Add(ref ip, 2)], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)), ref f.Feedback.Ics[Unsafe.Add(ref ip, 4)]);
+                            DefineLiteralProp(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), f.K[Unsafe.Add(ref ip, 2)], Unsafe.Add(ref r0, Unsafe.Add(ref ip, 3)), ref ic);
                             ip = ref Unsafe.Add(ref ip, 5);
                             continue;
                         }
@@ -477,7 +491,7 @@ internal sealed partial class Vm
                             continue;
                         case Op.ArrayPush:
                             f.Pc = PcAt(ref code0, ref ip) + 1;
-                            Unsafe.As<JsArray>(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)).Ref!).Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2)));
+                            Unsafe.As<JsArray>(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)).Ref!).PushDenseChecked(in Unsafe.Add(ref r0, Unsafe.Add(ref ip, 2)));
                             ip = ref Unsafe.Add(ref ip, 3);
                             continue;
 
@@ -928,7 +942,15 @@ internal sealed partial class Vm
                         {
                             int target = Unsafe.Add(ref ip, 1);
                             ref int tip = ref Unsafe.Add(ref code0, target);
-                            if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip) && --_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+                            if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip))
+                            {
+                                if (--_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+                                if (_jit != null && JitTryOsrRun(f, target, out result))
+                                {
+                                    if (result.Bits == JsValue.EmptyBits) { thrown = TakePending(); goto Unwind; }
+                                    goto Return;
+                                }
+                            }
                             ip = ref tip;
                             continue;
                         }
@@ -940,7 +962,15 @@ internal sealed partial class Vm
                             {
                                 int target = Unsafe.Add(ref ip, 2);
                                 ref int tip = ref Unsafe.Add(ref code0, target);
-                                if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip) && --_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+                                if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip))
+                                {
+                                    if (--_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+                                    if (_jit != null && JitTryOsrRun(f, target, out result))
+                                    {
+                                        if (result.Bits == JsValue.EmptyBits) { thrown = TakePending(); goto Unwind; }
+                                        goto Return;
+                                    }
+                                }
                                 ip = ref tip;
                             }
                             else ip = ref Unsafe.Add(ref ip, 3);
@@ -1067,8 +1097,8 @@ internal sealed partial class Vm
                                 var pa = Unsafe.As<JsArray>(ov.Ref!);
                                 if (pa.Dense && pa.LengthWritable && pa.Extensible && pa.Length < uint.MaxValue - 1 && !JsArray.ProtoChainMayHaveIndices(pa.Proto))
                                 {
-                                    pa.Push(Unsafe.Add(ref r0, Unsafe.Add(ref ip, 5)));
-                                    Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)) = new JsValue((double)pa.Length);
+                                    pa.PushDenseChecked(in Unsafe.Add(ref r0, Unsafe.Add(ref ip, 5)));
+                                    JsValue.StoreNumber(ref Unsafe.Add(ref r0, Unsafe.Add(ref ip, 1)), pa.Length);
                                     ip = ref Unsafe.Add(ref ip, 7);
                                     continue;
                                 }
@@ -1257,8 +1287,17 @@ internal sealed partial class Vm
         }
     JumpOperand3:
         {
-            ref int tip = ref Unsafe.Add(ref code0, Unsafe.Add(ref ip, 3));
-            if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip) && --_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+            int target3 = Unsafe.Add(ref ip, 3);
+            ref int tip = ref Unsafe.Add(ref code0, target3);
+            if (!Unsafe.IsAddressGreaterThan(ref tip, ref ip))
+            {
+                if (--_ticks <= 0) { f.Pc = PcAt(ref code0, ref ip) + 1; Checkpoint(); }
+                if (_jit != null && JitTryOsrRun(f, target3, out result))
+                {
+                    if (result.Bits == JsValue.EmptyBits) { thrown = TakePending(); goto Unwind; }
+                    goto Return;
+                }
+            }
             ip = ref tip;
             goto Dispatch;
         }
@@ -1324,6 +1363,11 @@ internal sealed partial class Vm
                 }
             }
             f.RetIndex = dst;
+            if (_jit != null && JitTryEnterRun(f, out result))
+            {
+                if (result.Bits == JsValue.EmptyBits) { thrown = TakePending(); goto Unwind; }
+                goto Return;
+            }
             code0 = ref MemoryMarshal.GetArrayDataReference(calleeTemplate.Code);
             ip = ref code0;
             r0 = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(regs), argStart);
@@ -1343,6 +1387,21 @@ internal sealed partial class Vm
             }
             else
             {
+                if ((flags & FrameFlags.CallbackLoop) != 0)
+                {
+                    if (StepCallbackLoop(f, result))
+                    {
+                        ip = ref code0;
+                        goto Dispatch;
+                    }
+                    PopFrame(f);
+                    return result;
+                }
+                if (ReferenceEquals(f, _deoptReturnFrame))
+                {
+                    _deoptReturnFrame = null;
+                    return result;
+                }
                 if ((flags & FrameFlags.Construct) != 0 && result.IsNotObject)
                 {
                     result = ConstructReturnValue(f, result);
@@ -1420,6 +1479,17 @@ internal sealed partial class Vm
         {
             try
             {
+                if (!recovering && _jit != null && (f.Flags & FrameFlags.Coroutine) == 0 && JitTryRunGuarded(f, out var r))
+                {
+                    if (r.Bits == JsValue.EmptyBits) { f = FrameAt(Sp - 1); recovering = true; continue; }
+                    if ((f.Flags & FrameFlags.Construct) != 0 && r.IsNotObject)
+                    {
+                        r = ConstructReturnValue(f, r);
+                        if (r.IsEmpty) { Pending = TakePending(); f = ConstructReturnThrow(f); recovering = true; continue; }
+                    }
+                    PopFrame(f);
+                    return r;
+                }
                 return RunLoop(f, recovering);
             }
             catch (JsThrowException ex) when (CatchesEscape())
@@ -1508,6 +1578,79 @@ internal sealed partial class Vm
         DetachFrame(f);
     }
 
+    /// <summary>Advances an in-loop dense Array callback frame to the next element; returns false when done or needing fallback.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool StepCallbackLoop(Frame f, in JsValue result)
+    {
+        ref var cb = ref _cb;
+        switch (cb.Kind)
+        {
+            case 1: // map
+                JsValue.Store(ref cb.OutItems![cb.Index], result);
+                break;
+            case 2: // filter
+                if (TruthyInline(result))
+                {
+                    JsValue.Store(ref cb.OutItems![cb.OutCount++], cb.CurrentElem);
+                    if (cb.OutCount == cb.OutLimit) { cb.Index++; return false; }
+                }
+                break;
+            case 3: // some
+                if (TruthyInline(result)) { cb.EarlyExit = true; cb.ExitResult = JsValue.True; cb.Index++; return false; }
+                break;
+            case 4: // every
+                if (!TruthyInline(result)) { cb.EarlyExit = true; cb.ExitResult = JsValue.False; cb.Index++; return false; }
+                break;
+            case 5: // reduce
+            case 6: // reduceRight
+                JsValue.Store(ref cb.Acc, result);
+                break;
+        }
+        long next = cb.Index + 1;
+        cb.Index = next;
+        if (next >= cb.Length) return false;
+        long elemIdx = cb.Kind == 6 ? cb.Length - 1 - next : next;
+        if (!cb.Source.TryGetElement((uint)elemIdx, out var v)) return false;
+        if (--_ticks <= 0) Checkpoint();
+        var regs = f.Regs;
+        int b = f.Base;
+        int pc = cb.ParamCount;
+        if (cb.Kind < 5)
+        {
+            if (cb.Kind == 2) cb.CurrentElem = v;
+            if (pc > 0)
+            {
+                JsValue.Store(ref regs[b], v);
+                if (pc > 1)
+                {
+                    JsValue.StoreNumber(ref regs[b + 1], elemIdx);
+                    if (pc > 2) JsValue.Store(ref regs[b + 2], cb.Self);
+                }
+            }
+        }
+        else
+        {
+            if (pc > 0)
+            {
+                JsValue.Store(ref regs[b], cb.Acc);
+                if (pc > 1)
+                {
+                    JsValue.Store(ref regs[b + 1], v);
+                    if (pc > 2)
+                    {
+                        JsValue.StoreNumber(ref regs[b + 2], elemIdx);
+                        if (pc > 3) JsValue.Store(ref regs[b + 3], cb.Self);
+                    }
+                }
+            }
+        }
+        for (int j = pc; j < cb.InitUndefEnd; j++) regs[b + j] = default;
+        if (_poisonRegisters) for (int j = cb.InitUndefEnd; j < f.T.RegisterCount; j++) regs[b + j] = s_poison;
+        if (f.EnvDepth != 0) { f.Env = f.Callee.Env; f.EnvDepth = 0; }
+        f.Pc = 0;
+        return true;
+    }
+
     /// <summary>[[Construct]] return semantics for a non-object result; <see cref="JsValue.Empty"/> with <see cref="Pending"/> set when they throw.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private JsValue ConstructReturnValue(Frame f, JsValue value)
@@ -1570,7 +1713,7 @@ internal sealed partial class Vm
             }
         }
         if (fv.IsObject && fv.Ref is JsClosure tc && (tc.Template.Flags & InlineCallMask) == 0
-            && (f.Flags & (FrameFlags.Construct | FrameFlags.Coroutine | FrameFlags.OwnsRegs)) == 0)
+            && (f.Flags & (FrameFlags.Construct | FrameFlags.Coroutine | FrameFlags.OwnsRegs | FrameFlags.CallbackLoop)) == 0)
         {
             if (--_ticks <= 0) Checkpoint();
             // the arguments live in the registers being released: stage them in a reusable buffer
@@ -1627,6 +1770,11 @@ internal sealed partial class Vm
             JsValue r;
             if (fo is JsBuiltin b)
             {
+                if (b.IntrinsicId != BuiltinIntrinsic.None && TryCallBuiltinIntrinsic(b.IntrinsicId, regs, thisIndex, argStart, argc, out double numRes))
+                {
+                    JsValue.StoreNumber(ref regs[dst], numRes);
+                    return null;
+                }
                 if (b.IsRedirected)
                 {
                     var rf = TryPushRedirectedCall(b, thisIndex, regs, argStart, argc);
@@ -1652,6 +1800,68 @@ internal sealed partial class Vm
     }
 
     /// <summary>
+    /// Fast direct dispatch for pure numeric/string builtin intrinsics inside <see cref="CallOutOfLoop"/>,
+    /// avoiding <see cref="NativeArgs"/> construction, delegate invocation, and double-delegate dispatch on <c>Math.*</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryCallBuiltinIntrinsic(BuiltinIntrinsic id, JsValue[] regs, int thisIndex, int argStart, int argc, out double result)
+    {
+        if (argc >= 1)
+        {
+            ref readonly var a0 = ref regs[argStart];
+            if (a0.IsNumber)
+            {
+                double x = JsValue.LoadNumber(a0);
+                switch (id)
+                {
+                    case BuiltinIntrinsic.MathSqrt: result = Math.Sqrt(x); return true;
+                    case BuiltinIntrinsic.MathAbs: result = Math.Abs(x); return true;
+                    case BuiltinIntrinsic.MathFloor: result = Math.Floor(x); return true;
+                    case BuiltinIntrinsic.MathCeil: result = Math.Ceiling(x); return true;
+                    case BuiltinIntrinsic.MathTrunc: result = Math.Truncate(x); return true;
+                    case BuiltinIntrinsic.MathRound: result = JitMathRound(x); return true;
+                    case BuiltinIntrinsic.MathSin: result = Math.Sin(x); return true;
+                    case BuiltinIntrinsic.MathCos: result = Math.Cos(x); return true;
+                    case BuiltinIntrinsic.MathLog: result = Math.Log(x); return true;
+                    case BuiltinIntrinsic.MathExp: result = Math.Exp(x); return true;
+                    case BuiltinIntrinsic.MathFround: result = (float)x; return true;
+                    case BuiltinIntrinsic.MathClz32: result = JitMathClz32(x); return true;
+                    case BuiltinIntrinsic.StringCharCodeAt:
+                        if (thisIndex >= 0 && regs[thisIndex].IsString)
+                        {
+                            int idx = (int)x;
+                            if (idx == x)
+                            {
+                                result = JitStringCharCodeAt(in regs[thisIndex], idx);
+                                return true;
+                            }
+                        }
+                        break;
+                    case BuiltinIntrinsic.MathMin:
+                        if (argc == 2 && regs[argStart + 1].IsNumber) { result = JitMathMin2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
+                        if (argc == 3 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber) { result = JitMathMin3(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2])); return true; }
+                        break;
+                    case BuiltinIntrinsic.MathMax:
+                        if (argc == 2 && regs[argStart + 1].IsNumber) { result = JitMathMax2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
+                        if (argc == 3 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber) { result = JitMathMax3(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2])); return true; }
+                        break;
+                    case BuiltinIntrinsic.MathPow:
+                        if (argc >= 2 && regs[argStart + 1].IsNumber) { result = MathBuiltins.Pow(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
+                        break;
+                    case BuiltinIntrinsic.MathImul:
+                        if (argc >= 2 && regs[argStart + 1].IsNumber) { result = JitMathImul(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
+                        break;
+                    case BuiltinIntrinsic.MathAtan2:
+                        if (argc >= 2 && regs[argStart + 1].IsNumber) { result = Math.Atan2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
+                        break;
+                }
+            }
+        }
+        result = 0;
+        return false;
+    }
+
+    /// <summary>
     /// Op.GetProp on a cached accessor: the pushed frame of a getter the loop can enter (its result goes to the instruction's
     /// destination when it returns, and the loop continues after the instruction), or null when the result is stored.
     /// </summary>
@@ -1663,7 +1873,7 @@ internal sealed partial class Vm
         {
             f.Pc = pc + 5;
             if (--_ticks <= 0) Checkpoint();
-            var nf = PushFrame(c, receiver, ReadOnlySpan<JsValue>.Empty, default, FrameFlags.None);
+            var nf = PushGetterFrame(c, in receiver);
             nf.RetIndex = dst;
             return nf;
         }
@@ -1688,7 +1898,7 @@ internal sealed partial class Vm
         {
             if (--_ticks <= 0) Checkpoint();
             if (c.IsDerived || c.FieldInit != null) return PushClassNewFrame(c, f, argStart, argc, fv, dst);
-            var nf = PushNewFrame(c, regs, argStart, argc, NewInstance(c, ConstructPrototype(c)), fv);
+            var nf = PushConstructFrame(c, regs, argStart, argc, JsValue.FromObject(NewInstance(c, ConstructPrototype(c))), fv);
             nf.RetIndex = dst;
             return nf;
         }
@@ -1910,11 +2120,16 @@ internal sealed partial class Vm
         return Operations.StrictEquals(a, b);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private JsObject ConstructPrototype(JsClosure c)
     {
         var fast = c.PrototypeFast();
-        if (fast != null) return fast;
+        return fast ?? ConstructPrototypeSlow(c);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private JsObject ConstructPrototypeSlow(JsClosure c)
+    {
         var proto = c.Get("prototype");
         return proto.IsObject ? proto.AsObjectUnchecked : Operations.GetPrototypeFromConstructor(Realm, c, Realm.ObjectPrototype);
     }
@@ -1957,7 +2172,8 @@ internal sealed partial class Vm
     {
         if (c.IsDerived) return JsValue.Empty;
         var nt = Unsafe.As<JsObject>(newTarget.Ref!);   // a new.target is an object, checked where it came from
-        return JsValue.FromObject(NewInstance(nt, Operations.GetPrototypeFromConstructor(Realm, nt, Realm.ObjectPrototype)));
+        var proto = nt is JsClosure ntc ? ConstructPrototype(ntc) : Operations.GetPrototypeFromConstructor(Realm, nt, Realm.ObjectPrototype);
+        return JsValue.FromObject(NewInstance(nt, proto));
     }
 
     /// <summary>

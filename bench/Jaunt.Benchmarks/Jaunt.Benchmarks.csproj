@@ -19,6 +19,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Jaunt/Jaunt.csproj" />
+    <ProjectReference Include="../../src/Jaunt.Jit/Jaunt.Jit.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- cross-engine measurement protocol shared with samples/Jaunt.AotHost -->

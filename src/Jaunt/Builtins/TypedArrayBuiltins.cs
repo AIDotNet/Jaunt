@@ -263,6 +263,69 @@ internal sealed class JsTypedArray : JsObject
         return true;
     }
 
+    /// <summary>Unboxed JIT fast path: reads element <paramref name="idx"/> directly into a double without JsValue XOR.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetDoubleFast(int idx, out double result)
+    {
+        if (BitConverter.IsLittleEndian && !Buffer.Detached)
+        {
+            var data = Buffer.Data;
+            int shift = ElementShift(Kind);
+            int len = _length;
+            if (len >= 0) { if ((long)ByteOffset + ((long)len << shift) > data.Length) { result = 0; return false; } }
+            else { if (ByteOffset > data.Length) { result = 0; return false; } len = (data.Length - ByteOffset) >> shift; }
+            if ((uint)idx < (uint)len)
+            {
+                ref byte b = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(data), (nint)(ByteOffset + ((long)idx << shift)));
+                switch (Kind)
+                {
+                    case TypedKind.Float64: { double d = Unsafe.ReadUnaligned<double>(ref b); result = double.IsNaN(d) ? JsValue.CanonicalNaN : d; return true; }
+                    case TypedKind.Int32: result = Unsafe.ReadUnaligned<int>(ref b); return true;
+                    case TypedKind.Uint32: result = Unsafe.ReadUnaligned<uint>(ref b); return true;
+                    case TypedKind.Uint8: case TypedKind.Uint8Clamped: result = b; return true;
+                    case TypedKind.Int8: result = (sbyte)b; return true;
+                    case TypedKind.Int16: result = Unsafe.ReadUnaligned<short>(ref b); return true;
+                    case TypedKind.Uint16: result = Unsafe.ReadUnaligned<ushort>(ref b); return true;
+                    case TypedKind.Float32: { double d = Unsafe.ReadUnaligned<float>(ref b); result = double.IsNaN(d) ? JsValue.CanonicalNaN : d; return true; }
+                }
+            }
+        }
+        result = 0;
+        return false;
+    }
+
+    /// <summary>Unboxed JIT fast path: writes <paramref name="d"/> directly into element <paramref name="idx"/> without JsValue XOR.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TrySetDoubleFast(int idx, double d)
+    {
+        if (Kind is TypedKind.BigInt64 or TypedKind.BigUint64 || Buffer.Immutable) return false;
+        if (BitConverter.IsLittleEndian && !Buffer.Detached)
+        {
+            var data = Buffer.Data;
+            int shift = ElementShift(Kind);
+            int len = _length;
+            if (len >= 0) { if ((long)ByteOffset + ((long)len << shift) > data.Length) return false; }
+            else { if (ByteOffset > data.Length) return false; len = (data.Length - ByteOffset) >> shift; }
+            if ((uint)idx < (uint)len)
+            {
+                ref byte b = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(data), (nint)(ByteOffset + ((long)idx << shift)));
+                switch (Kind)
+                {
+                    case TypedKind.Float64: Unsafe.WriteUnaligned(ref b, d); return true;
+                    case TypedKind.Int32: Unsafe.WriteUnaligned(ref b, Operations.DoubleToInt32(d)); return true;
+                    case TypedKind.Uint32: Unsafe.WriteUnaligned(ref b, (uint)Operations.DoubleToInt32(d)); return true;
+                    case TypedKind.Uint8: b = (byte)Operations.DoubleToInt32(d); return true;
+                    case TypedKind.Int8: b = (byte)(sbyte)Operations.DoubleToInt32(d); return true;
+                    case TypedKind.Int16: Unsafe.WriteUnaligned(ref b, (short)Operations.DoubleToInt32(d)); return true;
+                    case TypedKind.Uint16: Unsafe.WriteUnaligned(ref b, (ushort)Operations.DoubleToInt32(d)); return true;
+                    case TypedKind.Float32: Unsafe.WriteUnaligned(ref b, (float)d); return true;
+                    case TypedKind.Uint8Clamped: b = double.IsNaN(d) ? (byte)0 : (byte)Math.Clamp(Math.Round(d, MidpointRounding.ToEven), 0, 255); return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public JsValue GetElement(int index)
     {
         int es = ElementSize(Kind);

@@ -9,7 +9,7 @@ using Jaunt.Compiler;
 namespace Jaunt.Runtime;
 
 [Flags]
-internal enum FrameFlags : byte
+internal enum FrameFlags : ushort
 {
     None = 0,
     Construct = 1,
@@ -29,6 +29,8 @@ internal enum FrameFlags : byte
     /// pushes itself (see the EnterClosure block of <see cref="Vm.RunLoop"/>), so a frame whose flags are all clear returns on one test.
     /// </summary>
     Restore = 128,
+    /// <summary>Entry frame reused across elements of a dense Array callback builtin (<c>map</c>, <c>filter</c>, <c>reduce</c>, etc.).</summary>
+    CallbackLoop = 256,
 }
 
 internal enum SuspendKind : byte { None, Yield, YieldRaw, Await, Initial, Thrown }
@@ -124,9 +126,9 @@ internal sealed partial class Vm
     internal Dictionary<string, JsSymbol> EnsureSymbolRegistry() => _symbolRegistry ??= new Dictionary<string, JsSymbol>(StringComparer.Ordinal);
     private readonly List<JsValue[]> _chunks = new();
     /// <summary><c>_chunks[_chunkIndex]</c>, kept at hand so a call does not go through the list.</summary>
-    private JsValue[] _chunk = Array.Empty<JsValue>();
+    internal JsValue[] _chunk = Array.Empty<JsValue>();
     private int _chunkIndex;
-    private int _top;
+    internal int _top;
     private const int InitialChunkSize = 128;
     private const int MaxChunkSize = 64 * 1024;
     /// <summary>
@@ -136,14 +138,14 @@ internal sealed partial class Vm
     /// instead of linking them (Caller) and tracking the innermost one in a field saves three GC write barriers per
     /// call and return, which is the hottest path of the VM.
     /// </summary>
-    private Frame?[] _frames = new Frame?[16];
+    internal Frame?[] _frames = new Frame?[16];
     /// <summary>Number of active bytecode frames: <c>_frames[0..Sp)</c>.</summary>
     public int Sp;
     /// <summary>
     /// <see cref="MaxDepth"/> less the native (CLR) nesting levels entered through <see cref="EnterNative"/>, which count toward it:
     /// a call may push a frame while <c>Sp &lt; _spLimit</c>, one comparison of two fields on the call path.
     /// </summary>
-    private int _spLimit = DefaultMaxDepth;
+    internal int _spLimit = DefaultMaxDepth;
     /// <summary>Call depth charged against <see cref="MaxDepth"/>: bytecode frames plus native nesting levels.</summary>
     public int Depth => Sp + (_maxDepth - _spLimit);
     /// <summary>The innermost active frame, or null when no bytecode is running.</summary>
@@ -160,7 +162,7 @@ internal sealed partial class Vm
         get => _maxDepth;
         set { _spLimit += value - _maxDepth; _maxDepth = value; }
     }
-    private int _ticks = int.MaxValue;
+    internal int _ticks = int.MaxValue;
     private int _tickChunk = int.MaxValue;
     private long _workUsed;
     private long _maxWork = long.MaxValue;
@@ -435,7 +437,7 @@ internal sealed partial class Vm
     /// <see cref="_poisonRegisters"/> it stays 0 and the chunk is cleared whole: every pushed frame then takes the path of a new
     /// high-water mark, which is where the call instruction checks for poisoning, so it does not test the flag itself.
     /// </summary>
-    private int _hwm;
+    internal int _hwm;
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteHighWater(int top)
     {
@@ -659,6 +661,53 @@ internal sealed partial class Vm
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Frame PushCallFrameOutOfLine(JsClosure c, JsValue[] callerRegs, int thisIndex, int argStart, int argc) =>
         PushCallFrame(c, callerRegs, thisIndex, argStart, argc);
+
+    /// <summary>Fast 0-arg frame push for a cached getter closure: uses <see cref="FrameFlags.None"/> when it fits in the current chunk and realm so return hits the fast path.</summary>
+    private Frame PushGetterFrame(JsClosure c, in JsValue receiver)
+    {
+        var t = c.Template;
+        int count = t.RegisterCount;
+        int b = _top;
+        int end = b + count;
+        if (Sp < _spLimit && end <= _chunk.Length && (t.Flags & FunctionFlags.NeedsArgsArray) == 0 && !c.HasRareParts && ReferenceEquals(Realm, c.Realm) && !_poisonRegisters)
+        {
+            var f = RentFrame();
+            var regs = _chunk;
+            f.SavedTop = b;
+            f.Base = b;
+            _top = end;
+            if (end > _hwm) NoteHighWater(end);
+            if (!ReferenceEquals(f.Regs, regs)) f.Regs = regs;
+            int initEnd = t.InitUndefEnd < 0 ? count : t.InitUndefEnd;
+            for (int i = 0; i < initEnd; i++) regs[b + i] = default;
+            if (!ReferenceEquals(f.Callee, c))
+            {
+                f.Callee = c;
+                var fb = c.Feedback;
+                if (!ReferenceEquals(f.Feedback, fb)) f.Feedback = fb;
+            }
+            f.Pc = 0;
+            var env = c.Env;
+            if (!ReferenceEquals(f.Env, env)) f.Env = env;
+            f.EnvDepth = 0;
+            f.Suspend = SuspendKind.None;
+            if (f.ThisBox != null) f.ThisBox = null;
+            f.Flags = FrameFlags.None;
+            if ((t.Flags & FunctionFlags.Arrow) != 0)
+            {
+                ref readonly var bt = ref c.BoundThis;
+                if (!ReferenceEquals(f.This.Ref, bt.Ref) || f.This.Bits != bt.Bits) f.This = bt;
+            }
+            else if ((t.Flags & FunctionFlags.Strict) != 0 || receiver.IsObject)
+            {
+                if (!ReferenceEquals(f.This.Ref, receiver.Ref) || f.This.Bits != receiver.Bits) f.This = receiver;
+            }
+            else f.This = CoerceSloppyThis(c.Realm, receiver);
+            Sp++;
+            return f;
+        }
+        return PushFrame(c, receiver, ReadOnlySpan<JsValue>.Empty, default, FrameFlags.None);
+    }
 
     /// <summary><see cref="PushCallFrame"/> for the interpreter's New: the frame constructs <paramref name="obj"/>.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1032,6 +1081,8 @@ internal sealed partial class Vm
                 return (t.Flags & FunctionFlags.Async) != 0 ? AsyncGenerators.Start(this, c, thisValue, args) : Coroutines.StartGenerator(this, c, thisValue, args);
             return Coroutines.StartAsync(this, c, thisValue, args);
         }
+        if (_jit != null && c.Feedback.JitFastEntry != null && JitTryFastCall(c, args, out var fastResult))
+            return fastResult;
         EnsureStack();
         var f = PushFrame(c, thisValue, args, newTarget, FrameFlags.None);
         return Run(f);
@@ -1083,6 +1134,8 @@ internal sealed partial class Vm
     /// </summary>
     internal JsValue CallCallback(JsClosure c, JsValue thisValue, in JsValue a0, in JsValue a1, in JsValue a2, in JsValue a3, int argc)
     {
+        if (_jit != null && c.Feedback.JitFastEntry != null && JitTryFastCallback(c, in a0, in a1, argc, out var fastResult))
+            return fastResult;
         if (Depth + 1 > MaxDepth) StackOverflowFrame();
         var t = c.Template;
         var f = RentFrame();
@@ -1128,6 +1181,159 @@ internal sealed partial class Vm
         if (argc > 2 && start < 3) args[2 - start] = a2;
         if (argc > 3 && start < 4) args[3 - start] = a3;
         return args;
+    }
+
+    private struct CallbackLoopState
+    {
+        public JsArray Source;
+        public JsValue Self;
+        public JsValue[]? OutItems;
+        public int OutCount;
+        public int OutLimit;
+        public JsValue Acc;
+        public JsValue CurrentElem;
+        public long Index;
+        public long Length;
+        public int ParamCount;
+        public int InitUndefEnd;
+        public byte Kind; // 0=forEach, 1=map, 2=filter, 3=some, 4=every, 5=reduce, 6=reduceRight
+        public bool EarlyExit;
+        public JsValue ExitResult;
+    }
+
+    private CallbackLoopState _cb;
+
+    /// <summary>True when <paramref name="c"/> can reuse one entry frame across dense Array callback iterations.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool CanRunCallbackLoop(JsClosure c, in JsValue thisArg)
+    {
+        // When JIT is attached, let CallCallback warm up and dispatch to JitFastEntry.
+        if (_jit != null) return false;
+        var t = c.Template;
+        if ((t.Flags & FunctionFlags.NeedsArgsArray) != 0 || c.HasRareParts || !ReferenceEquals(Realm, c.Realm)) return false;
+        // Sloppy non-arrow functions with a non-nullish primitive thisArg must box a fresh wrapper object per call.
+        if ((t.Flags & (FunctionFlags.Strict | FunctionFlags.Arrow)) == 0 && !thisArg.IsObject && !thisArg.IsNullOrUndefined) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Runs dense array iterations of <c>forEach</c>/<c>map</c>/<c>filter</c>/<c>some</c>/<c>every</c> inside a single
+    /// <see cref="RunGuarded"/>/<see cref="RunLoop"/> activation, reusing the callback's frame and register window.
+    /// Returns the next unprocessed index (or <paramref name="len"/> when finished).
+    /// </summary>
+    internal long RunArrayIterateLoop(
+        JsArray source, JsClosure cb, JsValue thisArg, JsValue self, long startIndex, long len,
+        in JsValue firstElem, int kind, JsValue[]? outItems, ref int outCount, int outLimit,
+        out bool earlyExit, out JsValue earlyResult)
+    {
+        if (Depth + 1 > MaxDepth) StackOverflowFrame();
+        var t = cb.Template;
+        var f = RentFrame();
+        f.SavedTop = _top;
+        f.SavedChunkIndex = _chunkIndex;
+        var regs = AllocRegs(t.RegisterCount, out int b, out f.ChunkIndex);
+        f.Base = b;
+        if (!ReferenceEquals(f.Regs, regs)) f.Regs = regs;
+        int pc = t.ParamCount < 3 ? t.ParamCount : 3;
+        int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+        if (pc > 0)
+        {
+            JsValue.Store(ref regs[b], firstElem);
+            if (pc > 1)
+            {
+                JsValue.StoreNumber(ref regs[b + 1], startIndex);
+                if (pc > 2) JsValue.Store(ref regs[b + 2], self);
+            }
+        }
+        for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+        if (_poisonRegisters) for (int j = initEnd; j < t.RegisterCount; j++) regs[b + j] = s_poison;
+        SetupFrame(f, cb, thisArg, JsValue.Undefined, FrameFlags.CallbackLoop);
+        var prev = _cb;
+        _cb = new CallbackLoopState
+        {
+            Source = source,
+            Self = self,
+            OutItems = outItems,
+            OutCount = outCount,
+            OutLimit = outLimit,
+            CurrentElem = firstElem,
+            Index = startIndex,
+            Length = len,
+            ParamCount = pc,
+            InitUndefEnd = initEnd,
+            Kind = (byte)kind,
+        };
+        try
+        {
+            RunGuarded(f);
+            outCount = _cb.OutCount;
+            earlyExit = _cb.EarlyExit;
+            earlyResult = _cb.ExitResult;
+            return _cb.Index;
+        }
+        finally
+        {
+            _cb = prev;
+        }
+    }
+
+    /// <summary>
+    /// Runs dense array iterations of <c>reduce</c>/<c>reduceRight</c> inside a single <see cref="RunGuarded"/>/<see cref="RunLoop"/>
+    /// activation, reusing the callback's frame and register window. Returns the next unprocessed cursor <c>k</c>.
+    /// </summary>
+    internal long RunArrayReduceLoop(
+        JsArray source, JsClosure cb, JsValue self, long startK, long len, bool right,
+        ref JsValue acc, in JsValue firstElem)
+    {
+        if (Depth + 1 > MaxDepth) StackOverflowFrame();
+        var t = cb.Template;
+        var f = RentFrame();
+        f.SavedTop = _top;
+        f.SavedChunkIndex = _chunkIndex;
+        var regs = AllocRegs(t.RegisterCount, out int b, out f.ChunkIndex);
+        f.Base = b;
+        if (!ReferenceEquals(f.Regs, regs)) f.Regs = regs;
+        int pc = t.ParamCount < 4 ? t.ParamCount : 4;
+        int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+        long elemIdx = right ? len - 1 - startK : startK;
+        if (pc > 0)
+        {
+            JsValue.Store(ref regs[b], acc);
+            if (pc > 1)
+            {
+                JsValue.Store(ref regs[b + 1], firstElem);
+                if (pc > 2)
+                {
+                    JsValue.StoreNumber(ref regs[b + 2], elemIdx);
+                    if (pc > 3) JsValue.Store(ref regs[b + 3], self);
+                }
+            }
+        }
+        for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+        if (_poisonRegisters) for (int j = initEnd; j < t.RegisterCount; j++) regs[b + j] = s_poison;
+        SetupFrame(f, cb, JsValue.Undefined, JsValue.Undefined, FrameFlags.CallbackLoop);
+        var prev = _cb;
+        _cb = new CallbackLoopState
+        {
+            Source = source,
+            Self = self,
+            Acc = acc,
+            Index = startK,
+            Length = len,
+            ParamCount = pc,
+            InitUndefEnd = initEnd,
+            Kind = (byte)(right ? 6 : 5),
+        };
+        try
+        {
+            RunGuarded(f);
+            acc = _cb.Acc;
+            return _cb.Index;
+        }
+        finally
+        {
+            _cb = prev;
+        }
     }
 
     private JsValue[]? _sortScratch;

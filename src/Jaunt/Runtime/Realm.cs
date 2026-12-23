@@ -916,10 +916,6 @@ internal sealed partial class Realm
     private int _mapPristineEpoch = -1;
     private int _mapIterSlot = -1, _mapNextSlot = -1, _setIterSlot = -1, _setNextSlot = -1;
 
-    /// <summary>
-    /// Whether iterating <paramref name="m"/> with for-of/spread observably equals walking its table: the object has no own
-    /// @@iterator, its prototype's @@iterator is the original entries/values and the iterator prototype's next is the original.
-    /// </summary>
     private int _strIterSlot = -1, _strNextSlot = -1, _strPristineEpoch = -1;
 
     /// <summary>Whether for-of over a string may walk the code points directly: String.prototype[Symbol.iterator] and %StringIteratorPrototype%.next are the intrinsics.</summary>
@@ -937,6 +933,10 @@ internal sealed partial class Realm
             && ReferenceEquals(StringIteratorPrototype.ReadSlot(_strNextSlot).Ref, StringIteratorNext);
     }
 
+    /// <summary>
+    /// Whether iterating <paramref name="m"/> with for-of/spread observably equals walking its table: the object has no own
+    /// @@iterator, its prototype's @@iterator is the original entries/values and the iterator prototype's next is the original.
+    /// </summary>
     public bool IsMapIterationPristine(JsMap m)
     {
         var proto = m.IsSet ? SetPrototype : MapPrototype;

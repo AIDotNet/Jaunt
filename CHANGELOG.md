@@ -3,6 +3,73 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
+## 1.0.6 (2026-12-23)
+
+Adds the opt-in `Jaunt.Jit` tiered IL JIT compiler package and delivers major non-JIT interpreter and NativeAOT
+performance improvements. `Jaunt` remains 100% NativeAOT-compatible with zero runtime or trim overhead when JIT is not
+enabled.
+
+### Added
+
+- **Opt-in `Jaunt.Jit` package** (`net8.0;net10.0;net11.0`, [docs/jit.md](docs/jit.md)): a dedicated tiered IL JIT
+  compiler enabled via `JsJit.CreateEngine()` or `new JsEngineOptions().WithJit()` on JIT-capable .NET runtimes
+  (`RuntimeFeature.IsDynamicCodeCompiled`), keeping the core `Jaunt` package completely free of `Reflection.Emit` and
+  100% NativeAOT/trim clean.
+  - **Tier 1 Baseline JIT**: compiles hot bytecode functions directly to IL (`DynamicMethod`) with inlined register/constant
+    access, arithmetic, bitwise, comparisons, monomorphic property/element/global inline caches, direct closure calls,
+    and exception/cancellation/budget checkpoints.
+  - **Tier 2 Type-Specialized Optimizing JIT**: unboxes numeric registers (`double`) and array/typed-array elements,
+    inlines pure `Math.*` and `String.prototype.charCodeAt` intrinsics, specializes monomorphic loops with speculative
+    guards and exact PC-level deoptimization back into the interpreter, and compiles unboxed fast-call entry points
+    (`JitFastEntry`) for hot numeric functions and array callbacks.
+  - **On-Stack Replacement (OSR)**: compiles and enters hot long-running loops mid-execution without waiting for the
+    enclosing function to return.
+  - **Full semantic & security parity**: preserves `MaxInstructions`, `Timeout`, `MaxTrackedBytes`, `MaxOutputBytes`,
+    `MaxStackDepth`, `CancellationToken`, realm isolation, and `JsPlugin` `FreshRealm` isolation.
+  - Core JIT extension hook (`IJsJitCompiler`, `JsJitStats`, `JsEngineOptions.JitCompiler`, `JsEngine.JitStats`) and
+    dedicated benchmark modes (`--jit`, `--jit-cross`).
+
+### Performance
+
+- **In-loop dense `Array` callback runner (`CallbackLoop`)**: `Array.prototype.map`, `filter`, `reduce`, `reduceRight`,
+  `forEach`, `some`, and `every` on dense arrays (length ≥ 4) reuse a single callback `Frame` and register window across
+  elements inside one `RunGuarded`/`RunLoop` activation, avoiding per-element frame rent/setup/teardown and EH re-entry.
+  `arrays` improved from 2375 µs to 1390.5 µs (**1.71x faster**, 3.95x vs Jint).
+- **Classes, constructors, getters, and private fields**:
+  - `ObjectExtras` stores the first private class element (`Private0`) inline, eliminating the `PrivateElement[2]` array
+    allocation and linear scan for single-private-field classes.
+  - Cached 0-arg getters use `PushGetterFrame` with `FrameFlags.None` when fitting in the current chunk and realm,
+    returning on the 4-instruction fast return path.
+  - `ConstructThis` uses `PrototypeFast()` and `NewOp` dispatches directly to `PushConstructFrame`.
+  - `classes` improved from 4450 µs to 2970.6 µs (**1.50x faster**, 10.49x vs Jint) with 29% less allocation
+    (1328 → 937.6 KB/op).
+- **Zero-overhead non-JIT isolation**: moved JIT fast-call/OSR/entry hooks in `Vm` and `Interpreter` behind `[NoInlining]`
+  helpers (`Vm.JitSupport.cs`), keeping `CallClosure` and `CallCallback` completely free of `try/catch` frames and
+  shrinking `RunLoop` IL size. `fib(20)` improved from 744.8 µs to 668.5 µs (**10.11x vs Jint**).
+- **Direct intrinsic dispatch, literal IC inlining, and dense push**:
+  - `CallOutOfLoop` dispatches pure `Math.*` and `String.prototype.charCodeAt` calls directly (`TryCallBuiltinIntrinsic`)
+    without `NativeArgs` or delegate indirection.
+  - `Op.DefinePropK` inlines the `AddTransition` IC fast path; `Op.ArrayPush` and `arr.push(v)` use `JsArray.PushDenseChecked`.
+- **`String.prototype.split` and `JSON` optimizations**:
+  - `String.prototype.split` pre-counts single-character separators with SIMD `ReadOnlySpan<char>.Count` (and exact-sizes
+    empty-separator splits), allocating one exact `JsValue[]` via `JsArray.TakingItems`. `strings` allocation dropped 28%
+    (456 → 326.4 KB/op).
+  - `JsonParser` adds a 64-entry direct-mapped `(Shape, key)` transition cache for repeated object shapes, and
+    `NumberFormatting.AppendFinite` formats finite floats via `stackalloc char[32]` directly into `StringBuilder` with
+    zero temporary string allocation in `JSON.stringify`.
+- **Lazy builtin registration**: Annex B HTML methods on `String.prototype`, `String.prototype.charCodeAt`, and `Math`
+  single-argument methods are registered lazily via `Realm.Method`, eliminating eager `JsBuiltin` and delegate allocations
+  during realm setup.
+
+### Quality
+
+- Fixed pre-existing XML documentation parameter warnings in `Realm.cs`, `DynamicScope.cs`, and `VmHelpers.cs` (zero
+  code warnings across `net8.0`, `net10.0`, and `net11.0`).
+- Verified with 650/650 `Jaunt.Tests` on `net10.0` (including 650/650 under `JAUNT_POISON_REGISTERS=1`), 27/27
+  `Jaunt.Jit.Tests` (59/59 cross-engine workloads bit-for-bit exact between interpreter and JIT), zero AOT/trim warnings
+  under `IlcTreatWarningsAsErrors=true`, and updated CI workflows (`verify.yml`, `release.yml`, `verify-package.sh`) to
+  test and ship both `Jaunt` and `Jaunt.Jit`.
+
 ## 1.0.5 (2026-12-10)
 
 A performance release. No public API change.

@@ -52,10 +52,14 @@ jobs:
         run: |
           dotnet test tests/Jaunt.Tests -c Release -p:JauntTestAllFrameworks=true -f net8.0
           dotnet test tests/Jaunt.Tests -c Release -p:JauntTestAllFrameworks=true -f net10.0
+          dotnet test tests/Jaunt.Jit.Tests -c Release -p:JauntTestAllFrameworks=true -f net8.0
+          dotnet test tests/Jaunt.Jit.Tests -c Release -p:JauntTestAllFrameworks=true -f net10.0
 
       - name: Unit tests (CoreCLR net11.0)
         working-directory: eng/sdk11
-        run: dotnet test ../../tests/Jaunt.Tests -c Release -p:JauntTestAllFrameworks=true -f net11.0
+        run: |
+          dotnet test ../../tests/Jaunt.Tests -c Release -p:JauntTestAllFrameworks=true -f net11.0
+          dotnet test ../../tests/Jaunt.Jit.Tests -c Release -p:JauntTestAllFrameworks=true -f net11.0
 
       - name: Fetch test262 at the pinned revision
         run: |
