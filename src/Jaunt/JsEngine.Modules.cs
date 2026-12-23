@@ -48,6 +48,28 @@ public interface IJsAsyncModuleResolver
         => ResolveAsync(specifier, referrerId, cancellationToken);
 }
 
+/// <summary>Evaluation mode requested by a dynamic import.</summary>
+public enum JsDynamicImportPhase
+{
+    /// <summary>Load, link and evaluate the module.</summary>
+    Evaluation,
+    /// <summary>Load the graph and evaluate asynchronous dependencies before returning a deferred namespace.</summary>
+    Defer,
+    /// <summary>Load only the requested module source without loading dependencies.</summary>
+    Source,
+}
+
+/// <summary>
+/// Handles dynamic <c>import()</c> requests whose loading requires asynchronous host work. The completion callback must
+/// be invoked from a legal execution context for the engine; browser hosts should post it to their page task queue.
+/// </summary>
+public interface IJsDynamicModuleResolver : IJsModuleResolver
+{
+    /// <summary>Starts resolving a dynamic import. Pass either a source or an error to <paramref name="complete"/>.</summary>
+    void ResolveDynamicImport(string specifier, string? referrerId, IReadOnlyDictionary<string, string> attributes,
+        JsDynamicImportPhase phase, CancellationToken cancellationToken, Action<JsModuleSource?, Exception?> complete);
+}
+
 /// <summary>Resolver backed by an in-memory dictionary of module sources (keys are canonical ids).</summary>
 public sealed class JsDictionaryModuleResolver : IJsModuleResolver
 {
@@ -115,6 +137,13 @@ public sealed class JsDictionaryModuleResolver : IJsModuleResolver
 public sealed partial class JsEngine
 {
     private Dictionary<string, ModuleInstance>? _modules;
+    private IJsDynamicModuleResolver? _dynamicModuleResolver;
+
+    /// <summary>Sets the asynchronous host resolver used by dynamic <c>import()</c>, including requests from classic scripts.</summary>
+    public void SetDynamicModuleResolver(IJsDynamicModuleResolver? resolver)
+        => WithExclusive(() => _dynamicModuleResolver = resolver);
+
+    internal IJsDynamicModuleResolver? DynamicModuleResolver => _dynamicModuleResolver;
 
     private ModuleInstance Instantiate(string id, JsModule module, object? resolver)
     {
@@ -136,7 +165,7 @@ public sealed partial class JsEngine
     /// A <c>type: "json"</c> / <c>type: "text"</c> request must load a JSON / text module, and those modules need that
     /// attribute.
     /// </summary>
-    private static void CheckModuleType(JsModuleSource src, Dictionary<string, string> attrs, bool dynamic = false)
+    internal static void CheckModuleType(JsModuleSource src, Dictionary<string, string> attrs, bool dynamic = false)
     {
         attrs.TryGetValue("type", out var type);
         string? actual = src.Module.IsJsonModule ? "json" : src.Module.IsTextModule ? "text" : src.Module.IsBytesModule ? "bytes" : null;
@@ -292,11 +321,17 @@ public sealed partial class JsEngine
         finally { EndRoot(root); }
     }
 
-    /// <summary>Dynamic import(): resolves through the referrer's resolver (synchronous resolvers only).</summary>
+    /// <summary>Dynamic import(): resolves through the referrer's resolver.</summary>
     internal ModuleInstance LoadModuleForDynamicImport(string specifier, ModuleInstance? referrer)
     {
         var (resolver, src) = ResolveForDynamicImport(specifier, referrer);
-        var m = LoadGraphSync(src.Id, src.Module, resolver);
+        return LinkDynamicImport(src, resolver);
+    }
+
+    internal ModuleInstance LinkDynamicImport(JsModuleSource source, object? resolver)
+    {
+        var moduleResolver = resolver as IJsModuleResolver;
+        var m = LoadGraphSync(source.Id, source.Module, moduleResolver);
         if (m.Status == ModuleStatus.New) Modules.Link(Realm, m);
         return m;
     }
@@ -308,9 +343,12 @@ public sealed partial class JsEngine
         return Instantiate(src.Id, src.Module, resolver);
     }
 
-    private (IJsModuleResolver Resolver, JsModuleSource Source) ResolveForDynamicImport(string specifier, ModuleInstance? referrer)
+    internal ModuleInstance ResolveModuleForSourceImport(JsModuleSource source, object? resolver)
+        => Instantiate(source.Id, source.Module, resolver);
+
+    internal (IJsModuleResolver Resolver, JsModuleSource Source) ResolveForDynamicImport(string specifier, ModuleInstance? referrer)
     {
-        var resolverObj = referrer?.Resolver ?? _options.ModuleResolver;
+        var resolverObj = referrer?.Resolver ?? _dynamicModuleResolver ?? _options.ModuleResolver;
         IJsModuleResolver? resolver = resolverObj as IJsModuleResolver;
         if (resolver == null)
             throw new JaunModuleResolutionException(resolverObj == null

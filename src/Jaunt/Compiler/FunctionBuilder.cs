@@ -22,22 +22,25 @@ internal sealed class FunctionBuilder
     public int IcCount;
     private int _lastLine = -1, _lastCol = -1;
     private int _lastPosPc, _lastPosLine, _lastPosCol;
+    private TypeScriptSourceMap? _sourceMap;
 
     public int Pc => Code.Count;
 
     // Builders are pooled per thread: compiling allocates the output arrays only (Finish copies them out).
     [ThreadStatic] private static Stack<FunctionBuilder>? t_pool;
 
-    public static FunctionBuilder Rent()
+    public static FunctionBuilder Rent(TypeScriptSourceMap? sourceMap = null)
     {
         var pool = t_pool;
-        if (pool != null && pool.Count > 0) return pool.Pop();
-        return new FunctionBuilder();
+        var builder = pool != null && pool.Count > 0 ? pool.Pop() : new FunctionBuilder();
+        builder._sourceMap = sourceMap;
+        return builder;
     }
 
     /// <summary>Clears the builder and returns it to the pool. The builder must not be used afterwards.</summary>
     public void Return()
     {
+        _sourceMap = null; // the thread pool must not hold the last compile's source text or VM budget callback
         if (Code.Capacity > 1 << 16) return; // do not keep unusually large buffers alive
         Code.Clear();
         _constants.Clear();
@@ -152,7 +155,8 @@ internal sealed class FunctionBuilder
         if (loc.Line == _lastLine && loc.Column == _lastCol) return;
         _lastLine = loc.Line;
         _lastCol = loc.Column;
-        int pc = Code.Count, line = loc.Line, col = loc.Column + 1;
+        var (line, col) = _sourceMap?.OriginalPosition(node.Start) ?? (loc.Line, loc.Column + 1);
+        int pc = Code.Count;
         WriteVarUInt(_positions, (uint)(pc - _lastPosPc));
         WriteVarInt(_positions, line - _lastPosLine);
         WriteVarInt(_positions, col - _lastPosCol);

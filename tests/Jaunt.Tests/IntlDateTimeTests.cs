@@ -22,6 +22,7 @@ public class IntlDateTimeTests
 
     [Theory]
     [InlineData("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(Date.UTC(2019, 0, 3, 14, 5))", "1/3/2019")]
+    [InlineData("var o = new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { era: 'short', year: 'numeric', timeZone: 'UTC' }).resolvedOptions(); [o.locale, o.calendar, o.numberingSystem].join('|')", "ja-JP-u-ca-japanese|japanese|latn")]
     [InlineData("new Intl.DateTimeFormat('en-US', { timeStyle: 'short', hourCycle: 'h23', timeZone: 'UTC' }).format(Date.UTC(2019, 0, 3, 14, 5))", "14:05")]
     [InlineData("new Intl.DateTimeFormat('en', { hour: 'numeric', minute: 'numeric', hourCycle: 'h24', timeZone: 'UTC' }).format(Date.UTC(2019, 0, 3, 0, 5))", "24:05")]
     [InlineData("new Intl.DateTimeFormat('de', { timeZone: 'UTC' }).format(Date.UTC(2019, 0, 3))", "3.1.2019")]

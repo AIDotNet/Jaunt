@@ -84,6 +84,10 @@ public class IntlLocaleTests
             """);
 
     [Fact]
+    public void DurationFormatUsesJapaneseUnits() =>
+        Expect("1 時間 2 分", "new Intl.DurationFormat('ja', { style: 'long' }).format({ hours: 1, minutes: 2 })");
+
+    [Fact]
     public void DurationFormatResolvedOptionsAndParts() =>
         Expect("numeric|2-digit|numeric|auto|hour,literal,minute", """
             var df = new Intl.DurationFormat('en', { style: 'digital' });

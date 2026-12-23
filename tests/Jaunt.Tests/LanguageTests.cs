@@ -88,6 +88,9 @@ public class LanguageTests
     [InlineData("-1.5e300 * 1e10", "-Infinity")]
     [InlineData("(255).toString(16)", "ff")]
     [InlineData("(0.5).toString(2)", "0.1")]
+    [InlineData("(2 ** 64).toString(36)", "3w5e11264sgsg")]
+    [InlineData("(2 ** 63).toString(36) === (2n ** 63n).toString(36)", "true")]
+    [InlineData("Number.MAX_VALUE.toString(36) === BigInt(Number.MAX_VALUE).toString(36)", "true")]
     [InlineData("'b' in {b: 1}", "true")]
     [InlineData("delete ({a:1}).a", "true")]
     // variables & scoping
@@ -310,6 +313,23 @@ public class LanguageTests
         var ex = Assert.Throws<JsLimitExceededException>(() => e.Evaluate("function f(n) { return f(n + 1) } f(0)"));
         Assert.Equal(JsLimitKind.StackDepth, ex.Kind);
         Assert.True(e.IsFaulted);
+    }
+
+    [Fact]
+    public void CatchableStackOverflowHonorsDepthAndLeavesEngineUsable()
+    {
+        using var e = new JsEngine(new JsEngineOptions
+        {
+            Limits = new JsLimits { MaxStackDepth = 100, CatchableStackOverflow = true }
+        });
+        Assert.True(e.Evaluate("""
+            let calls = 0;
+            function probe() { ++calls; return probe(); }
+            try { probe(); } catch (e) { e instanceof RangeError && calls > 90 && calls <= 100; }
+            """).AsBoolean());
+        Assert.Equal("RangeError", Assert.Throws<JsException>(() => e.Evaluate("probe()")).Name);
+        Assert.False(e.IsFaulted);
+        Assert.Equal(42.0, e.Evaluate("21 * 2").AsNumber());
     }
 
     [Fact]

@@ -31,6 +31,13 @@ public class IntlTextTests
     }
 
     [Fact]
+    public void CollatorResolvesLocaleSensitiveOptions()
+    {
+        if (!HasIntl()) return;
+        Assert.Equal("zh,search,base", Eval("var o = new Intl.Collator('zh', { usage: 'search', sensitivity: 'base' }).resolvedOptions(); [o.locale, o.usage, o.sensitivity].join()"));
+    }
+
+    [Fact]
     public void LocaleCaseMapping()
     {
         if (!HasIntl()) return;
@@ -48,6 +55,15 @@ public class IntlTextTests
     }
 
     [Fact]
+    public void SegmenterHandlesChineseAndJapaneseWords()
+    {
+        if (!HasIntl()) return;
+        Assert.Equal("我|喜欢|吃|苹果", Eval("[...new Intl.Segmenter('zh', { granularity: 'word' }).segment('我喜欢吃苹果')].filter(s => s.isWordLike).map(s => s.segment).join('|')"));
+        Assert.Equal("今日|は|良い|天気|です", Eval("[...new Intl.Segmenter('ja', { granularity: 'word' }).segment('今日は良い天気です。')].filter(s => s.isWordLike).map(s => s.segment).join('|')"));
+        Assert.Equal("0,1,2", Eval("[...new Intl.Segmenter('ja', { granularity: 'grapheme' }).segment('日本語')].map(s => s.index).join()"));
+    }
+
+    [Fact]
     public void ListFormatJoins()
     {
         if (!HasIntl()) return;
@@ -58,12 +74,34 @@ public class IntlTextTests
     }
 
     [Fact]
+    public void ListFormatUsesJapaneseLocale()
+    {
+        if (!HasIntl()) return;
+        Assert.Equal("猫、犬", Eval("new Intl.ListFormat('ja').format(['猫', '犬'])"));
+    }
+
+    [Fact]
     public void DisplayNamesLookUpNames()
     {
         if (!HasIntl()) return;
         Assert.Equal("German,Germany,Latin,US Dollar,Gregorian Calendar,year",
             Eval("['language:de','region:DE','script:Latn','currency:USD','calendar:gregory','dateTimeField:year'].map(s => { var [t, c] = s.split(':'); return new Intl.DisplayNames('en', {type: t}).of(c); }).join()"));
         Assert.Equal("undefined,ZZZ", Eval("[String(new Intl.DisplayNames('en', {type: 'currency', fallback: 'none'}).of('ZZZ')), new Intl.DisplayNames('en', {type: 'currency'}).of('zzz')].join()"));
+    }
+
+    [Fact]
+    public void DisplayNamesUsesRequestedLocale()
+    {
+        if (!HasIntl()) return;
+        Assert.Equal("zh|美国", Eval("var f = new Intl.DisplayNames('zh', { type: 'region' }); [f.resolvedOptions().locale, f.of('US')].join('|')"));
+    }
+
+    [Fact]
+    public void RelativeTimeFormatUsesJapaneseLocale()
+    {
+        if (!HasIntl()) return;
+        Assert.Equal("ja|auto", Eval("var f = new Intl.RelativeTimeFormat('ja', { numeric: 'auto' }); [f.resolvedOptions().locale, f.resolvedOptions().numeric].join('|')"));
+        Assert.Equal("明日", Eval("new Intl.RelativeTimeFormat('ja', { numeric: 'auto' }).format(1, 'day')"));
     }
 
     [Fact]

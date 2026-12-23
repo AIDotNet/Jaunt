@@ -38,6 +38,7 @@ internal sealed partial class CodeGen
     private readonly ScriptTemplate _script;
     private readonly string _source;
     private readonly Action? _checkpoint;
+    private readonly TypeScriptSourceMap? _sourceMap;
 
     // per-function state
     private FunctionBuilder _fb = null!;
@@ -55,13 +56,14 @@ internal sealed partial class CodeGen
     private int _depth;
     private readonly int _maxDepth;
 
-    public CodeGen(ScriptTemplate script, string source, ScopeAnalyzer analyzer, int maxDepth, Action? checkpoint)
+    public CodeGen(ScriptTemplate script, string source, ScopeAnalyzer analyzer, int maxDepth, Action? checkpoint, TypeScriptSourceMap? sourceMap = null)
     {
         _script = script;
         _source = source;
         _analyzer = analyzer;
         _maxDepth = maxDepth;
         _checkpoint = checkpoint;
+        _sourceMap = sourceMap;
     }
 
     private void Enter(Node node)
@@ -166,7 +168,7 @@ internal sealed partial class CodeGen
 
     private void BeginFunction(FunctionInfo fi, FunctionTemplate t)
     {
-        _fb = FunctionBuilder.Rent();
+        _fb = FunctionBuilder.Rent(_sourceMap);
         _func = fi;
         _template = t;
         _control = new List<ControlEntry>();
@@ -217,13 +219,20 @@ internal sealed partial class CodeGen
         if ((f.Generator || f.Async) && (flags & FunctionFlags.Method) == 0) flags |= FunctionFlags.NoPrototype;
         if (fi.UsesArguments) flags |= FunctionFlags.UsesArguments;
 
+        // The erased range indexes the retained source, but the original arrow can span erased tokens at either end.
+        int sourceStart = fnNode.Start, sourceEnd = fnNode.End;
+        if (_sourceMap is not null && fnNode is ArrowFunctionExpression)
+        {
+            sourceStart = _sourceMap.ArrowStart(sourceStart);
+            if (f.Body is Expression) sourceEnd = _sourceMap.ArrowExpressionEnd(sourceEnd);
+        }
         var t = new FunctionTemplate
         {
             Name = name,
             Script = _script,
             Flags = flags,
-            SourceStart = fnNode.Start,
-            SourceEnd = fnNode.End,
+            SourceStart = sourceStart,
+            SourceEnd = sourceEnd,
         };
         BeginFunction(fi, t);
         var scope = fi.Scope;

@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace Jaunt.Runtime;
@@ -108,15 +109,18 @@ internal static class NumberFormatting
         if (double.IsPositiveInfinity(value)) return "Infinity";
         if (double.IsNegativeInfinity(value)) return "-Infinity";
         if (value == 0) return "0";
+        // At and above 2^64 every finite double is integral. Floating-point
+        // quotient/remainder arithmetic can round to a digit outside the radix.
+        if (Math.Abs(value) >= 18446744073709551616.0)
+            return BigIntOps.ToString(new BigInteger(value), radix);
         bool neg = value < 0;
         if (neg) value = -value;
         double intPart = Math.Floor(value);
         double frac = value - intPart;
         const string chars = "0123456789abcdefghijklmnopqrstuvwxyz";
-        // Integer digits are written backwards from `point`, fraction digits (at most 52) forwards from it. A double below
-        // 2^53 has at most 53 integer digits in any radix; the largest finite double has 1024 in radix 2.
-        Span<char> buf = intPart < 9007199254740992.0 ? stackalloc char[110] : new char[1080];
-        int point = buf.Length - 54, start = point, end = point;
+        // 64 binary digits plus a sign, followed by a point and up to 52 fraction digits.
+        Span<char> buf = stackalloc char[65 + 53];
+        int start = 65, end = 65;
         if (intPart == 0) buf[--start] = '0';
         else if (intPart <= uint.MaxValue)
         {
@@ -125,13 +129,8 @@ internal static class NumberFormatting
         }
         else
         {
-            while (intPart >= 1)
-            {
-                double q = Math.Floor(intPart / radix);
-                int digit = (int)(intPart - q * radix);
-                buf[--start] = chars[digit];
-                intPart = q;
-            }
+            ulong n = (ulong)intPart, b = (ulong)radix;
+            while (n != 0) { buf[--start] = chars[(int)(n % b)]; n /= b; }
         }
         if (frac > 0)
         {

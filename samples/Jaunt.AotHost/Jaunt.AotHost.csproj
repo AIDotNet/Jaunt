@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
-    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net8.0;net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net11.0;net11.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <PublishAot>true</PublishAot>
     <!-- an interpreter is throughput first: about 2% over the benchmark corpus for about 0.3 MB (docs/benchmarks.md) -->
@@ -15,7 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Jaunt/Jaunt.csproj" />
-    <ProjectReference Include="../../src/Jaunt.Generators/Jaunt.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained;TargetFramework" SetTargetFramework="TargetFramework=netstandard2.0" />
+    <ProjectReference Include="../../src/Jaunt.Generators/Jaunt.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained;TargetFramework" SetTargetFramework="TargetFramework=net11.0" />
   </ItemGroup>
   <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
     <!-- app-local ICU 72: the system icu.dll of Windows Server 2022 lacks APIs Intl needs (see docs/FEATURES.md) -->

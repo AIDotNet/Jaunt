@@ -234,52 +234,104 @@ internal static class Modules
         var engine = realm.Engine!;
         realm.Vm.EnqueueJob(new CallbackJob(r =>
         {
+            var resolverObject = referrer?.Resolver ?? engine.DynamicModuleResolver ?? engine.Options.ModuleResolver;
+            var dynamicResolver = resolverObject as IJsDynamicModuleResolver ?? engine.DynamicModuleResolver;
+            var (requestedSpecifier, attributes) = JsCompiler.SplitRequestKey(spec);
+            if (dynamicResolver is not null)
+            {
+                try
+                {
+                    dynamicResolver.ResolveDynamicImport(requestedSpecifier, referrer?.Id, attributes,
+                        phase switch { ModulePhase.Source => JsDynamicImportPhase.Source, ModulePhase.Defer => JsDynamicImportPhase.Defer, _ => JsDynamicImportPhase.Evaluation },
+                        engine.CurrentRoot?.Token ?? default,
+                        (source, error) =>
+                        {
+                            if (error is not null)
+                            {
+                                RejectDynamicImport(r, promise, error);
+                                return;
+                            }
+                            if (source is null)
+                            {
+                                promise.RejectWith(JsValue.FromObject(JsError.Create(r, ErrorKind.TypeError,
+                                    $"Cannot find module '{requestedSpecifier}'")));
+                                return;
+                            }
+                            try
+                            {
+                                JsEngine.CheckModuleType(source, new Dictionary<string, string>(attributes), dynamic: true);
+                                ContinueDynamicImport(r, promise, source, resolverObject, phase);
+                            }
+                            catch (Exception ex) { RejectDynamicImport(r, promise, ex); }
+                        });
+                }
+                catch (Exception ex) { RejectDynamicImport(r, promise, ex); }
+                return;
+            }
+
             try
             {
-                switch (phase)
+                if (phase == ModulePhase.Source)
                 {
-                    case ModulePhase.Source:
-                    {
-                        // import.source(): only the requested module is loaded (not its dependencies), nothing is linked
-                        var sm = engine.ResolveModuleForSourceImport(spec, referrer);
-                        promise.ResolveWith(JsValue.FromObject(GetModuleSource(r, sm) ?? throw NoModuleSource(r, sm)));
-                        break;
-                    }
-                    case ModulePhase.Defer:
-                    {
-                        // import.defer(): evaluates only the asynchronous transitive dependencies, then hands out the
-                        // deferred namespace (ContinueDynamicImport, defer phase)
-                        var m = engine.LoadModuleForDynamicImport(spec, referrer);
-                        var list = GatherAsynchronousTransitiveDependencies(m);
-                        if (list.Count == 0) { promise.ResolveWith(JsValue.FromObject(GetNamespace(r, m, deferred: true))); break; }
-                        var all = new DynamicImportContinuation(promise, m, deferred: true, list.Count);
-                        foreach (var dep in list) Evaluate(r, dep).Then(all);
-                        break;
-                    }
-                    default:
-                    {
-                        var m = engine.LoadModuleForDynamicImport(spec, referrer);
-                        Evaluate(r, m).Then(new DynamicImportContinuation(promise, m, deferred: false, 1));
-                        break;
-                    }
+                    // import.source(): only the requested module is loaded (not its dependencies), nothing is linked
+                    var sm = engine.ResolveModuleForSourceImport(spec, referrer);
+                    promise.ResolveWith(JsValue.FromObject(GetModuleSource(r, sm) ?? throw NoModuleSource(r, sm)));
+                    return;
                 }
+                var (syncResolver, source) = engine.ResolveForDynamicImport(spec, referrer);
+                ContinueDynamicImport(r, promise, source, syncResolver, phase);
             }
-            catch (JsThrowException ex)
-            {
-                promise.RejectWith(ex.Value);
-            }
-            catch (JaunModuleResolutionException mre)
-            {
-                promise.RejectWith(JsValue.FromObject(JsError.Create(r, ErrorKind.TypeError, mre.Message)));
-            }
-            catch (JsCompileException ce)
-            {
-                // a module (or one of its dependencies) failed to load: early errors reject with a SyntaxError
-                var kind = ce.Code is "ModuleNotFound" or "ModuleTypeMismatch" ? ErrorKind.TypeError : ErrorKind.SyntaxError;
-                promise.RejectWith(JsValue.FromObject(JsError.Create(r, kind, ce.Message)));
-            }
+            catch (Exception ex) { RejectDynamicImport(r, promise, ex); }
         }));
         return JsValue.FromObject(promise);
+    }
+
+    private static void ContinueDynamicImport(Realm realm, JsPromise promise, JsModuleSource source, object? resolver, ModulePhase phase)
+    {
+        var engine = realm.Engine!;
+        if (phase == ModulePhase.Source)
+        {
+            var module = engine.ResolveModuleForSourceImport(source, resolver);
+            promise.ResolveWith(JsValue.FromObject(GetModuleSource(realm, module) ?? throw NoModuleSource(realm, module)));
+            return;
+        }
+        var linked = engine.LinkDynamicImport(source, resolver);
+        if (phase == ModulePhase.Defer)
+        {
+            var dependencies = GatherAsynchronousTransitiveDependencies(linked);
+            if (dependencies.Count == 0)
+            {
+                promise.ResolveWith(JsValue.FromObject(GetNamespace(realm, linked, deferred: true)));
+                return;
+            }
+            var all = new DynamicImportContinuation(promise, linked, deferred: true, dependencies.Count);
+            foreach (var dependency in dependencies) Evaluate(realm, dependency).Then(all);
+            return;
+        }
+        Evaluate(realm, linked).Then(new DynamicImportContinuation(promise, linked, deferred: false, 1));
+    }
+
+    private static void RejectDynamicImport(Realm realm, JsPromise promise, Exception error)
+    {
+        switch (error)
+        {
+            case JsThrowException thrown:
+                promise.RejectWith(thrown.Value);
+                break;
+            case JaunModuleResolutionException resolution:
+                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.TypeError, resolution.Message)));
+                break;
+            case JsCompileException compile:
+                var kind = compile.Code is "ModuleNotFound" or "ModuleTypeMismatch" ? ErrorKind.TypeError : ErrorKind.SyntaxError;
+                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, kind, compile.Message)));
+                break;
+            case OperationCanceledException:
+                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.Error, "Dynamic import was cancelled.")));
+                break;
+            default:
+                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.TypeError, error.Message)));
+                break;
+        }
     }
 
     /// <summary>

@@ -29,6 +29,13 @@ public sealed class JsCompileOptions
     public TimeSpan? Timeout { get; init; }
     /// <summary>Keep the source text for <c>Function.prototype.toString</c>. Default true.</summary>
     public bool RetainSource { get; init; } = true;
+    /// <summary>Enable the stage-3 decorators syntax. Default false, matching V8's default parser.</summary>
+    public bool EnableDecorators { get; init; }
+    /// <summary>
+    /// Accept erasable TypeScript syntax in <c>CompileScript</c>, <c>CompileModule</c> and <c>JsEngine.Evaluate</c>.
+    /// Default false. This does not type-check the source or enable TypeScript in dynamically compiled JavaScript.
+    /// </summary>
+    public bool EnableTypeScript { get; init; }
 
     private JsCompileOptions? _eval, _function, _script;
 
@@ -46,7 +53,8 @@ public sealed class JsCompileOptions
     private JsCompileOptions Derive(string name) => new()
     {
         SourceName = name, MaxSourceLength = MaxSourceLength, MaxNestingDepth = MaxNestingDepth, MaxNodes = MaxNodes,
-        Timeout = Timeout, RetainSource = RetainSource,
+        Timeout = Timeout, RetainSource = RetainSource, EnableDecorators = EnableDecorators,
+        // Runtime compilation is JavaScript-only even when the host opts in to TypeScript.
     };
 }
 
@@ -313,14 +321,15 @@ public static class JsCompiler
         private CancellationToken _ct;
         private Jaunt.Runtime.Vm? _vm;
 
-        private ParseSession(int slot, (bool NewTarget, bool Super, bool SuperCall, bool CheckPrivate) o, bool checkTokens)
+        private ParseSession(int slot, (bool NewTarget, bool Super, bool SuperCall, bool CheckPrivate, bool Decorators) o, bool checkTokens)
         {
             _slot = slot;
             Parser = new Parser(new ParserOptions
             {
                 EcmaVersion = EcmaVersion.Latest,
                 // stage-3 module proposals: `import source x from "m"` / `import.source()`, `import defer * as ns` / `import.defer()`
-                ExperimentalESFeatures = ExperimentalESFeatures.SourcePhaseImports | ExperimentalESFeatures.DeferImportEvaluation | ExperimentalESFeatures.Decorators,
+                ExperimentalESFeatures = ExperimentalESFeatures.SourcePhaseImports | ExperimentalESFeatures.DeferImportEvaluation
+                    | (o.Decorators ? ExperimentalESFeatures.Decorators : ExperimentalESFeatures.None),
                 AllowNewTargetOutsideFunction = o.NewTarget,
                 AllowSuperOutsideMethod = o.Super,
                 AllowSuperCallOutsideConstructor = o.SuperCall,
@@ -341,11 +350,12 @@ public static class JsCompiler
         /// <summary>Above this length a source's parser also checks the budget by tokens; below it, a run of tokens without nodes lasts a few milliseconds at most.</summary>
         private const int TokenCheckedSourceLength = 256 * 1024;
 
-        public static ParseSession Rent((bool NewTarget, bool Super, bool SuperCall, bool CheckPrivate) o, int sourceLength)
+        public static ParseSession Rent((bool NewTarget, bool Super, bool SuperCall, bool CheckPrivate, bool Decorators) o, int sourceLength)
         {
             bool checkTokens = sourceLength > TokenCheckedSourceLength;
-            int slot = (o.NewTarget ? 1 : 0) | (o.Super ? 2 : 0) | (o.SuperCall ? 4 : 0) | (o.CheckPrivate ? 8 : 0) | (checkTokens ? 16 : 0);
-            var cache = s_cache ??= new ParseSession?[32];
+            int slot = (o.NewTarget ? 1 : 0) | (o.Super ? 2 : 0) | (o.SuperCall ? 4 : 0) | (o.CheckPrivate ? 8 : 0)
+                | (o.Decorators ? 16 : 0) | (checkTokens ? 32 : 0);
+            var cache = s_cache ??= new ParseSession?[64];
             var s = cache[slot];
             if (s == null || s._inUse) s = new ParseSession(slot, o, checkTokens);   // re-entrant compile: use a private parser
             else cache[slot] = null;
@@ -367,7 +377,7 @@ public static class JsCompiler
             _name = "";
             // a parser that just handled a huge source keeps a large string pool: let it go instead of caching it
             if (Nodes > 100_000) return;
-            var cache = s_cache ??= new ParseSession?[32];
+            var cache = s_cache ??= new ParseSession?[64];
             cache[_slot] ??= this;
         }
 
@@ -388,24 +398,62 @@ public static class JsCompiler
         (bool AllowNewTarget, bool AllowSuper, bool InFieldInit, bool AllowSuperCall)? eval = null, Jaunt.Runtime.Vm? vm = null)
     {
         ArgumentNullException.ThrowIfNull(source);
+        bool typeScript = options.EnableTypeScript && eval == null;
+        if (!typeScript && !isModule && eval == null)
+            source = RootInputExtensions.Rewrite(source);
         string name = options.SourceName;
         if (source.Length > options.MaxSourceLength)
             throw new JsCompileException("SourceTooLarge", $"Source length {source.Length} exceeds the limit of {options.MaxSourceLength}.", name, 0, 0);
 
         long deadline = options.Timeout is { } to ? Stopwatch.GetTimestamp() + (long)(to.TotalSeconds * Stopwatch.Frequency) : long.MaxValue;
-        var session = ParseSession.Rent(eval is { } e0 ? (e0.AllowNewTarget, e0.AllowSuper, e0.AllowSuperCall, false) : (false, false, false, true), source.Length);
+        string parseSource = source;
+        TypeScriptSourceMap? sourceMap = null;
+        if (typeScript)
+        {
+            void Checkpoint() => ParseSession.CheckBudget(name, deadline, ct, vm);
+            try
+            {
+                Checkpoint();
+                parseSource = TypeScriptEraser.Erase(source, isModule, _ => Checkpoint(), options.MaxNestingDepth, options.MaxNodes,
+                    out var functionStarts, out var expressionEnds, out var shiftedStrings);
+                Checkpoint();
+                if (!ReferenceEquals(source, parseSource))
+                    sourceMap = new TypeScriptSourceMap(source, parseSource, Checkpoint, functionStarts, expressionEnds, shiftedStrings);
+            }
+            catch (TypeScriptEraseException te)
+            {
+                var (line, column) = new TypeScriptSourceMap(source, source, Checkpoint).OriginalPosition(te.Offset);
+                throw new JsCompileException(te.Code, te.Message, name, line, column, te);
+            }
+            catch (InsufficientExecutionStackException ise)
+            {
+                throw new JsCompileException("NestingTooDeep", "Source nesting is too deep to compile safely.", name, 0, 0, ise);
+            }
+        }
+
+        var session = ParseSession.Rent(eval is { } e0
+            ? (e0.AllowNewTarget, e0.AllowSuper, e0.AllowSuperCall, false, options.EnableDecorators)
+            : (false, false, false, true, options.EnableDecorators), parseSource.Length);
         session.Begin(name, options.MaxNodes, deadline, ct, vm);
         var parser = session.Parser;
         Program program;
         try
         {
             program = isModule
-                ? parser.ParseModule(source, name)
-                : parser.ParseScript(source, name, strict: options.Strict || forceStrict);
+                ? parser.ParseModule(parseSource, name)
+                : parser.ParseScript(parseSource, name, strict: options.Strict || forceStrict);
         }
         catch (ParseErrorException pe)
         {
-            throw new JsCompileException("SyntaxError", pe.Description ?? pe.Message, name, pe.LineNumber, pe.Column, pe);
+            int line = pe.LineNumber, column = pe.Column;
+            if (typeScript)
+            {
+                // Acornima reports zero-based columns, while Jaunt's TypeScript locations are one-based.
+                column = line > 0 ? column + 1 : 0;
+                if (sourceMap is not null)
+                    (line, column) = pe.Error.Index >= 0 ? sourceMap.OriginalPosition(pe.Error.Index) : sourceMap.OriginalPosition(line, column);
+            }
+            throw new JsCompileException("SyntaxError", pe.Description ?? pe.Message, name, line, column, pe);
         }
         catch (InsufficientExecutionStackException ise)
         {
@@ -428,7 +476,7 @@ public static class JsCompiler
         if (isModule)
         {
             try { module = BuildModuleRecord(program); }
-            catch (CompileError ce) { throw new JsCompileException(ce.Code, ce.Message, name, ce.Line, ce.Column, ce); }
+            catch (CompileError ce) { throw CompileException(ce, name, sourceMap); }
             script.Module = module;
         }
         int counter = 0;
@@ -438,12 +486,12 @@ public static class JsCompiler
             var analyzer = new ScopeAnalyzer(module, options.MaxNestingDepth, checkpoint)
             {
                 // a direct eval needs the identifier "eval" (possibly written with \u escapes) in the source
-                MayContainEval = source.Contains("eval", StringComparison.Ordinal) || source.Contains("\\u", StringComparison.Ordinal),
+                MayContainEval = parseSource.Contains("eval", StringComparison.Ordinal) || parseSource.Contains("\\u", StringComparison.Ordinal),
             };
             if (eval is { } ev)
             {
                 analyzer.AnalyzeEval(program, script.Strict);
-                var egen = new CodeGen(script, source, analyzer, options.MaxNestingDepth, checkpoint);
+                var egen = new CodeGen(script, parseSource, analyzer, options.MaxNestingDepth, checkpoint);
                 script.Body = egen.CompileEval(program, ev.AllowNewTarget, ev.InFieldInit);
                 script.EvalContainsArguments = analyzer.EvalContainsArguments;
                 if (analyzer.EvalPrivateNames != null) script.EvalPrivateNames = new List<string>(analyzer.EvalPrivateNames).ToArray();
@@ -451,19 +499,25 @@ public static class JsCompiler
             }
             var fi = analyzer.AnalyzeProgram(program, isModule);
             if (options.Strict || forceStrict) fi.Strict = true;
-            var gen = new CodeGen(script, source, analyzer, options.MaxNestingDepth, checkpoint);
+            var gen = new CodeGen(script, parseSource, analyzer, options.MaxNestingDepth, checkpoint, sourceMap);
             script.Body = gen.CompileProgram(program, isModule);
             if (isModule) ResolveExportSlots(module!);
         }
         catch (CompileError ce)
         {
-            throw new JsCompileException(ce.Code, ce.Message, name, ce.Line, ce.Column, ce);
+            throw CompileException(ce, name, sourceMap);
         }
         catch (InsufficientExecutionStackException ise)
         {
             throw new JsCompileException("NestingTooDeep", "Source nesting is too deep to compile safely.", name, 0, 0, ise);
         }
         return script;
+    }
+
+    private static JsCompileException CompileException(CompileError error, string name, TypeScriptSourceMap? sourceMap)
+    {
+        var (line, column) = sourceMap?.OriginalPosition(error.Line, error.Column) ?? (error.Line, error.Column);
+        return new JsCompileException(error.Code, error.Message, name, line, column, error);
     }
 
     private static ModuleRecordInfo BuildModuleRecord(Program program)
