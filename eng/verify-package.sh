@@ -8,8 +8,8 @@ PKG_DIR="$(cd "${1:?usage: verify-package.sh <package-directory>}" && pwd)"
 TFMS="${TFMS:-net8.0 net10.0 net11.0}"
 
 shopt -s nullglob
-packages=("$PKG_DIR"/Jaunt.*.nupkg)
-if [ "${#packages[@]}" -ne 1 ]; then echo "FAIL: expected one Jaunt.*.nupkg in $PKG_DIR, found ${#packages[@]}"; exit 1; fi
+packages=("$PKG_DIR"/Jaunt.[0-9]*.nupkg)
+if [ "${#packages[@]}" -ne 1 ]; then echo "FAIL: expected one Jaunt.<version>.nupkg in $PKG_DIR, found ${#packages[@]}"; exit 1; fi
 nupkg="${packages[0]}"
 version="$(basename "$nupkg" .nupkg)"; version="${version#Jaunt.}"
 echo "=== $(basename "$nupkg")"
@@ -23,6 +23,24 @@ if [ ! -f "${nupkg%.nupkg}.snupkg" ]; then echo "FAIL: no symbol package next to
 nuspec="$(unzip -p "$nupkg" Jaunt.nuspec)"
 if grep -q 'Jaunt.Generators' <<<"$nuspec"; then echo "FAIL: Jaunt.Generators leaked into the package dependencies"; exit 1; fi
 if ! grep -qF '<license type="expression">MIT</license>' <<<"$nuspec"; then echo "FAIL: the package does not declare the MIT license"; exit 1; fi
+
+jit_packages=("$PKG_DIR"/Jaunt.Jit.[0-9]*.nupkg)
+has_jit=0
+if [ "${#jit_packages[@]}" -gt 1 ]; then echo "FAIL: expected at most one Jaunt.Jit.<version>.nupkg in $PKG_DIR, found ${#jit_packages[@]}"; exit 1; fi
+if [ "${#jit_packages[@]}" -eq 1 ]; then
+  has_jit=1
+  jit_nupkg="${jit_packages[0]}"
+  echo "=== $(basename "$jit_nupkg")"
+  jit_entries="$(unzip -Z1 "$jit_nupkg")"
+  for expected in lib/net8.0/Jaunt.Jit.dll lib/net10.0/Jaunt.Jit.dll lib/net11.0/Jaunt.Jit.dll \
+                  README.md THIRD_PARTY_NOTICES.md contentFiles/any/any/Jaunt.Jit.THIRD_PARTY_NOTICES.md; do
+    if ! grep -qxF "$expected" <<<"$jit_entries"; then echo "FAIL: $expected is missing from Jaunt.Jit package"; exit 1; fi
+  done
+  if [ ! -f "${jit_nupkg%.nupkg}.snupkg" ]; then echo "FAIL: no symbol package next to Jaunt.Jit .nupkg"; exit 1; fi
+  jit_nuspec="$(unzip -p "$jit_nupkg" Jaunt.Jit.nuspec)"
+  if ! grep -qF '<license type="expression">MIT</license>' <<<"$jit_nuspec"; then echo "FAIL: Jaunt.Jit does not declare the MIT license"; exit 1; fi
+  if ! grep -qF "id=\"Jaunt\"" <<<"$jit_nuspec"; then echo "FAIL: Jaunt.Jit does not depend on Jaunt"; exit 1; fi
+fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -81,4 +99,37 @@ for tfm in $TFMS; do
   dotnet run -c Release -f "$tfm"
   if [ ! -f "bin/Release/$tfm/Jaunt.THIRD_PARTY_NOTICES.md" ]; then echo "FAIL: notices not copied to the $tfm output"; exit 1; fi
 done
+
+if [ "$has_jit" -eq 1 ]; then
+  mkdir -p "$WORK/jit"
+  cd "$WORK/jit"
+  cp "$WORK/nuget.config" .
+  cat > JitConsumer.csproj <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>${TFMS// /;}</TargetFrameworks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Jaunt.Jit" Version="$version" />
+  </ItemGroup>
+</Project>
+EOF
+  cat > Program.cs <<'EOF'
+using Jaunt;
+using Jaunt.Jit;
+
+using var engine = new JsEngine(new JsEngineOptions().WithJit());
+var r = engine.Evaluate("function fib(n){return n<2?n:fib(n-1)+fib(n-2);} fib(16)").AsNumber();
+if (r != 987) throw new Exception("JIT Evaluate returned " + r);
+Console.WriteLine("jit package OK");
+EOF
+  for tfm in $TFMS; do
+    echo "=== jit consumer on $tfm"
+    dotnet run -c Release -f "$tfm"
+    if [ ! -f "bin/Release/$tfm/Jaunt.Jit.THIRD_PARTY_NOTICES.md" ]; then echo "FAIL: JIT notices not copied to the $tfm output"; exit 1; fi
+  done
+fi
 echo "OK: package verified"

@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net8.0;net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>Jaunt.Jit</RootNamespace>
+    <AssemblyName>Jaunt.Jit</AssemblyName>
+    <IsAotCompatible>false</IsAotCompatible>
+    <IsTrimmable>false</IsTrimmable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CS0618;IL2026;IL3050;IL3051</NoWarn>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Description>Jaunt.Jit: opt-in tiered IL JIT compiler (Baseline, Type-Specialized Optimizing JIT, OSR, and unboxed fast calls) for Jaunt on JIT-capable .NET runtimes.</Description>
+    <Version>1.0.6</Version>
+    <PackageReleaseNotes>https://github.com/AIDotNet/Jaunt/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <Authors>AIDotNet</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageTags>javascript;ecmascript;engine;jit;compiler;dynamicmethod;scripting</PackageTags>
+    <PackageProjectUrl>https://github.com/AIDotNet/Jaunt</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/AIDotNet/Jaunt.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Jaunt/Jaunt.csproj" />
+    <None Include="../../README.md" Visible="false" Pack="true" PackagePath="/" />
+    <None Include="../../THIRD_PARTY_NOTICES.md" Link="Jaunt.Jit.THIRD_PARTY_NOTICES.md" Visible="false"
+          Pack="true" PackagePath="/;contentFiles/any/any/Jaunt.Jit.THIRD_PARTY_NOTICES.md" PackageCopyToOutput="true"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Jaunt.Jit.Tests" />
+    <InternalsVisibleTo Include="Jaunt.Benchmarks" />
+  </ItemGroup>
+</Project>

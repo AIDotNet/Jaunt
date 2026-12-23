@@ -751,6 +751,20 @@ internal static class ArrayBuiltins
 
         public long Index => _buf != null ? BufferedCount : _index;
 
+        /// <summary>Exposes the active scratch page for direct buffered appends, growing/flushing if full.</summary>
+        public bool TryPrepareDirectBuffer(out JsValue[] buf, out int count, out int limit)
+        {
+            var b = _buf;
+            if (b == null) { buf = null!; count = 0; limit = 0; return false; }
+            if (_n == _limit) b = NextBuffer();
+            buf = b;
+            count = _n;
+            limit = _limit;
+            return true;
+        }
+
+        public void CommitDirectCount(int count) => _n = count;
+
         public void Append(JsValue v)
         {
             var buf = _buf;
@@ -1005,13 +1019,39 @@ internal static class ArrayBuiltins
         var self = JsValue.FromObject(o);
         var vm = realm.Vm;
         vm.TryPrepareFastCalls(cb, out var fast);
+        bool canLoop = fast != null && len >= 4 && (kind != 1 || mapFast) && vm.CanRunCallbackLoop(fast, thisArg);
         Args3 args = default;
         if (fast == null) args[2] = self;
         for (long i = 0; i < len; i++)
         {
             vm.Tick();
             JsValue v;
-            if (o is JsArray arr && arr.TryGetElement((uint)i, out v)) { }
+            if (o is JsArray arr && arr.TryGetElement((uint)i, out v))
+            {
+                if (canLoop)
+                {
+                    if (kind == 2)
+                    {
+                        if (sink.TryPrepareDirectBuffer(out var buf, out int cnt, out int lim))
+                        {
+                            long next = vm.RunArrayIterateLoop(arr, fast!, thisArg, self, i, len, in v, kind, buf, ref cnt, lim, out bool early, out var earlyRes);
+                            sink.CommitDirectCount(cnt);
+                            if (early) return earlyRes;
+                            i = next - 1;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        var outItems = kind == 1 ? Unsafe.As<JsArray>(result!).Items : null;
+                        int dummy = 0;
+                        long next = vm.RunArrayIterateLoop(arr, fast!, thisArg, self, i, len, in v, kind, outItems, ref dummy, 0, out bool early, out var earlyRes);
+                        if (early) return earlyRes;
+                        i = next - 1;
+                        continue;
+                    }
+                }
+            }
             else
             {
                 var key = Key(i);
@@ -1107,6 +1147,7 @@ internal static class ArrayBuiltins
         if (!have) throw JsErrors.TypeError(realm, "Reduce of empty array with no initial value");
         var vm = realm.Vm;
         vm.TryPrepareFastCalls(cb, out var fast);
+        bool canLoop = fast != null && len - k >= 4 && vm.CanRunCallbackLoop(fast, JsValue.Undefined);
         var args = fast == null ? new JsValue[4] : null;
         if (args != null) args[3] = self;
         for (; k < len; k++)
@@ -1114,7 +1155,14 @@ internal static class ArrayBuiltins
             vm.Tick();
             long i = right ? len - 1 - k : k;
             JsValue v;
-            if (o is JsArray arr && arr.TryGetElement((uint)i, out v)) { }
+            if (o is JsArray arr && arr.TryGetElement((uint)i, out v))
+            {
+                if (canLoop)
+                {
+                    k = vm.RunArrayReduceLoop(arr, fast!, self, k, len, right, ref acc, in v) - 1;
+                    continue;
+                }
+            }
             else
             {
                 var key = Key(i);

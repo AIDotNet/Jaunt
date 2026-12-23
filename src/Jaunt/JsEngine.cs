@@ -51,6 +51,8 @@ public sealed partial class JsEngine : IDisposable
         Vm.MaxPendingJobs = limits.MaxPendingJobs;
         Vm.MaxDepth = limits.MaxStackDepth;
         Vm.CanBlock = _options.CanBlock;
+        if (_options.JitCompiler is IJsJitRuntime jitRuntime && jitRuntime.IsSupported)
+            Vm.AttachJit(jitRuntime);
     }
 
     /// <summary>The options this engine was created with.</summary>

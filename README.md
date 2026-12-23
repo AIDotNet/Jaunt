@@ -66,6 +66,7 @@ JsEngine ── Realm (globals, lazily built intrinsics, module instances) ─�
 | one budget for a whole request | `engine.BeginExecution(options, token)` → `ParseJson` / `Invoke` / `ToJsonUtf8` / `FromObject` / `ToObject` → `Complete()` |
 | DTO mapping | `JsTypeInfo.Object<T>()…Build()` by hand, or `[JsSerializable(typeof(T))] partial class X : JsBindingContext` (the source generator ships in the `Jaunt` package) |
 | production plugins | `JsPlugin.Create(module, "export", inInfo, outInfo, options)` → FreshRealm per call, bounded concurrency |
+| opt-in JIT (CoreCLR) | `Jaunt.Jit` package: `JsJit.CreateEngine()` or `new JsEngineOptions { JitCompiler = JsJitCompiler.Default }` (see [`docs/jit.md`](docs/jit.md)) |
 | limits / isolation | `JsLimits` (Timeout, MaxInstructions, MaxStackDepth, MaxTrackedBytes, MaxOutputBytes, …), `JsProfile.Hardened` |
 
 Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; engine stays usable),
@@ -77,8 +78,10 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 | Path | Content |
 | --- | --- |
 | `src/Jaunt` | the engine (`net8.0;net10.0`, plus `net11.0` when built with the .NET 11 SDK) |
+| `src/Jaunt.Jit` | optional tiered IL JIT compiler (`Tier 1 Baseline`, `Tier 2 Type-Specialized`, `OSR`, unboxed `FastCall`); CoreCLR opt-in while keeping `Jaunt` 100% NativeAOT (see [`docs/jit.md`](docs/jit.md)) |
 | `src/Jaunt.Generators` | Roslyn source generator for DTO bindings (diagnostics `JAUNT001`–`JAUNT005`) |
 | `tests/Jaunt.Tests` | xUnit: language semantics, API contracts, limits, isolation, modules, async, DTO/JSON, generator |
+| `tests/Jaunt.Jit.Tests` | xUnit: Tier 1/Tier 2/OSR/FastCall/deopt/budget/threading tests + all 59 cross-engine workloads verified against the interpreter |
 | `samples/Jaunt.AotHost` | NativeAOT consumer host used by the release gate; its `bench` subcommand measures hot-path throughput under NativeAOT vs CoreCLR JIT |
 | `bench/Jaunt.Benchmarks` | BenchmarkDotNet suites + `--quick` harness, compared with Jint 4.17.0, plus the `--deep` suite |
 | `bench/deep` | deep-suite reference and chart renderer (`run.sh`, `render_charts.py`): tail latency, memory/GC, concurrency, compile scaling, host boundary, limits, soak |
@@ -92,8 +95,11 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 
 ```bash
 dotnet test tests/Jaunt.Tests                      # unit + contract tests
+dotnet test tests/Jaunt.Jit.Tests                  # JIT tests + all 59 cross-engine workloads
 ./eng/verify-aot.sh                                # NativeAOT gate (needs .NET 10 SDK; .NET 11 SDK via eng/sdk11)
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --quick
+dotnet run -c Release --project bench/Jaunt.Benchmarks -- --jit
+dotnet run -c Release --project bench/Jaunt.Benchmarks -- --jit-cross
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --deep all
 dotnet run -c Release --project bench/Jaunt.Benchmarks -- --filter '*'   # BenchmarkDotNet
 bench/cross/aot-vs-jit.sh                          # hot-path throughput: NativeAOT binary vs the same host on CoreCLR

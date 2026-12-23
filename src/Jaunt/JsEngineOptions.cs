@@ -79,6 +79,11 @@ public sealed class JsEngineOptions
     /// <c>Atomics.waitAsync</c> promises that can still settle (a timeout, or memory shared with another engine).
     /// </summary>
     public bool CanBlock { get; init; }
+    /// <summary>
+    /// Optional JIT compiler backend (provided by the separate <c>Jaunt.Jit</c> package for CoreCLR / JIT-capable hosts).
+    /// Default null: runs purely in the NativeAOT-compatible register interpreter.
+    /// </summary>
+    public IJsJitCompiler? JitCompiler { get; init; }
 }
 
 /// <summary>Information about an unhandled promise rejection.</summary>

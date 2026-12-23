@@ -53,10 +53,13 @@ jobs:
       # eng/sdk11/global.json selects the .NET 11 SDK, which adds net11.0 to the net8.0 and net10.0 assets
       - name: Pack
         working-directory: eng/sdk11
-        run: >
-          dotnet pack "$GITHUB_WORKSPACE/src/Jaunt" -c Release -o "$GITHUB_WORKSPACE/artifacts/package"
-          -p:Version=${{ steps.version.outputs.value }}
-          -p:ContinuousIntegrationBuild=true
+        run: |
+          dotnet pack "$GITHUB_WORKSPACE/src/Jaunt" -c Release -o "$GITHUB_WORKSPACE/artifacts/package" \
+            -p:Version=${{ steps.version.outputs.value }} \
+            -p:ContinuousIntegrationBuild=true
+          dotnet pack "$GITHUB_WORKSPACE/src/Jaunt.Jit" -c Release -o "$GITHUB_WORKSPACE/artifacts/package" \
+            -p:Version=${{ steps.version.outputs.value }} \
+            -p:ContinuousIntegrationBuild=true
 
       - name: Test the package as a consumer
         run: ./eng/verify-package.sh artifacts/package

@@ -851,6 +851,7 @@ internal sealed partial class Vm
         if (appends && obj.Dict == null && ic.Misses <= MaxIcMisses)
         {
             if (ic.Shape != null) ic.Misses++;
+            ic.Kind = IcKind.AddTransition;
             ic.Shape = shape;
             ic.Target = obj.Shape;
             ic.Slot = shape.Count;
@@ -912,7 +913,7 @@ internal sealed partial class Vm
         else fn.DefineOwnProperty("name", PropertyDescriptor.Data(new JsValue(name), PropFlags.Configurable));
     }
 
-    /// <param name="reserve">Properties the caller is about to add (the rest of an object literal), when the target takes a copy of the source's slots.</param>
+    /// <summary>CopyDataProperties (7.3.24). <paramref name="reserve"/> is the number of properties the caller is about to add (the rest of an object literal) when the target takes a copy of the source's slots.</summary>
     internal void CopyDataProperties(JsObject target, in JsValue source, ReadOnlySpan<JsValue> excluded, int reserve = 0)
     {
         if (source.IsNullOrUndefined) return;
@@ -1026,11 +1027,16 @@ internal sealed partial class Vm
     private static bool PrivateGetFast(in JsValue target, JsPrivateName name, ref JsValue dst)
     {
         if (target.IsNotObject || name.Kind != 0) return false;
-        var pe = Unsafe.As<JsObject>(target.Ref!).Extras?.PrivateElements;
-        if (pe == null) return false;
-        for (int i = 0; i < pe.Length; i++)
+        var ex = Unsafe.As<JsObject>(target.Ref!).Extras;
+        if (ex == null) return false;
+        if (ReferenceEquals(ex.Private0.Name, name)) { JsValue.Store(ref dst, ex.Private0.Value); return true; }
+        var pe = ex.PrivateElements;
+        if (pe != null)
         {
-            if (ReferenceEquals(pe[i].Name, name)) { JsValue.Store(ref dst, pe[i].Value); return true; }
+            for (int i = 0; i < pe.Length; i++)
+            {
+                if (ReferenceEquals(pe[i].Name, name)) { JsValue.Store(ref dst, pe[i].Value); return true; }
+            }
         }
         return false;
     }
@@ -1040,11 +1046,16 @@ internal sealed partial class Vm
     private static bool PrivateSetFast(in JsValue target, JsPrivateName name, in JsValue value)
     {
         if (target.IsNotObject || name.Kind != 0) return false;
-        var pe = Unsafe.As<JsObject>(target.Ref!).Extras?.PrivateElements;
-        if (pe == null) return false;
-        for (int i = 0; i < pe.Length; i++)
+        var ex = Unsafe.As<JsObject>(target.Ref!).Extras;
+        if (ex == null) return false;
+        if (ReferenceEquals(ex.Private0.Name, name)) { JsValue.Store(ref ex.Private0.Value, value); return true; }
+        var pe = ex.PrivateElements;
+        if (pe != null)
         {
-            if (ReferenceEquals(pe[i].Name, name)) { JsValue.Store(ref pe[i].Value, value); return true; }
+            for (int i = 0; i < pe.Length; i++)
+            {
+                if (ReferenceEquals(pe[i].Name, name)) { JsValue.Store(ref pe[i].Value, value); return true; }
+            }
         }
         return false;
     }
@@ -1057,7 +1068,7 @@ internal sealed partial class Vm
             throw JsErrors.TypeError(Realm, $"Cannot read private member {name.Description} from an object whose class did not declare it");
         switch (name.Kind)
         {
-            case 0: return target.AsObjectUnchecked.PrivateElements![i].Value;
+            case 0: return target.AsObjectUnchecked.GetPrivateSlot(i);
             case 1: return JsValue.FromObject(name.Method!);
             default:
                 if (name.Getter == null) throw JsErrors.TypeError(Realm, $"'{name.Description}' was defined without a getter");
@@ -1073,7 +1084,7 @@ internal sealed partial class Vm
             throw JsErrors.TypeError(Realm, $"Cannot write private member {name.Description} to an object whose class did not declare it");
         switch (name.Kind)
         {
-            case 0: target.AsObjectUnchecked.PrivateElements![i].Value = value; return;
+            case 0: target.AsObjectUnchecked.SetPrivateSlot(i, value); return;
             case 1: throw JsErrors.TypeError(Realm, $"Private method {name.Description} is not writable");
             default:
                 if (name.Setter == null) throw JsErrors.TypeError(Realm, $"'{name.Description}' was defined without a setter");

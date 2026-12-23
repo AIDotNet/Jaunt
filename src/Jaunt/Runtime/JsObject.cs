@@ -24,7 +24,9 @@ internal sealed class ObjectExtras
     public Shape? ChildRootShape;
     /// <summary>Layout (length, name) of the functions that have this one as their prototype.</summary>
     public Shape? FunctionChildShape;
-    /// <summary>Private class elements (#x): found by a scan for the name's identity, the end marked by a null name or the array's end.</summary>
+    /// <summary>First private class element (#x), stored inline to avoid an array allocation for single-field classes.</summary>
+    public PrivateElement Private0;
+    /// <summary>Additional private class elements beyond <see cref="Private0"/>: found by a scan for the name's identity, the end marked by a null name or the array's end.</summary>
     public PrivateElement[]? PrivateElements;
     /// <summary>Queue/page-mode state of a <see cref="JsArray"/>; null for dense arrays.</summary>
     public JsArray.ArrayQueueState? ArrayQueue;
@@ -73,25 +75,44 @@ internal class JsObject
 
     private static readonly JsValue[] NoSlots = Array.Empty<JsValue>();
 
-    /// <summary>The index in <see cref="PrivateElements"/> of the element named <paramref name="name"/>, or -1.</summary>
+    /// <summary>The slot index of the private element named <paramref name="name"/> (0 for <see cref="ObjectExtras.Private0"/>, 1+ for <see cref="ObjectExtras.PrivateElements"/>), or -1.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int FindPrivate(JsPrivateName name)
     {
-        var pe = Extras?.PrivateElements;
+        var ex = Extras;
+        if (ex == null) return -1;
+        if (ReferenceEquals(ex.Private0.Name, name)) return 0;
+        var pe = ex.PrivateElements;
         if (pe != null)
         {
             for (int i = 0; i < pe.Length; i++)
             {
-                if (ReferenceEquals(pe[i].Name, name)) return i;
+                if (ReferenceEquals(pe[i].Name, name)) return i + 1;
             }
         }
         return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue GetPrivateSlot(int index) => index == 0 ? Extras!.Private0.Value : Extras!.PrivateElements![index - 1].Value;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void SetPrivateSlot(int index, JsValue value)
+    {
+        if (index == 0) Extras!.Private0.Value = value;
+        else Extras!.PrivateElements![index - 1].Value = value;
     }
 
     /// <summary>Appends a private element whose name is known to be absent.</summary>
     internal void AddPrivate(JsPrivateName name, JsValue value)
     {
         var extras = Extras ??= new ObjectExtras();
+        if (extras.Private0.Name == null)
+        {
+            extras.Private0.Name = name;
+            extras.Private0.Value = value;
+            return;
+        }
         var pe = extras.PrivateElements;
         int i = 0;
         if (pe == null) extras.PrivateElements = pe = new PrivateElement[2];

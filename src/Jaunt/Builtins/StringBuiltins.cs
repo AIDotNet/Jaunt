@@ -12,6 +12,14 @@ internal static class StringBuiltins
         catch (ArgumentException) { return s; }   // lone surrogates
     }
 
+    internal static readonly NativeFn CharCodeAtFn = static (in NativeArgs a) =>
+    {
+        var s = Str(a);
+        var pv = a[0];
+        double p = pv.IsNumber && pv.Num == (int)pv.Num ? pv.Num : Operations.ToIntegerOrInfinity(a.Realm, pv);
+        return p < 0 || p >= s.Length ? JsValue.NaN : new JsValue((double)s[(int)p]);
+    };
+
     public static void Setup(Realm r)
     {
         var proto = new JsStringObject(r, "", r.ObjectPrototype);
@@ -69,13 +77,7 @@ internal static class StringBuiltins
             double p = Operations.ToIntegerOrInfinity(a.Realm, a[0]);
             return p < 0 || p >= s.Length ? JsValue.EmptyString : new JsValue(a.Realm.CharString(s[(int)p]));
         });
-        r.Method(proto, "charCodeAt", 1, static (in NativeArgs a) =>
-        {
-            var s = Str(a);
-            var pv = a[0];
-            double p = pv.IsNumber && pv.Num == (int)pv.Num ? pv.Num : Operations.ToIntegerOrInfinity(a.Realm, pv);
-            return p < 0 || p >= s.Length ? JsValue.NaN : new JsValue((double)s[(int)p]);
-        });
+        r.Method(proto, "charCodeAt", 1, CharCodeAtFn);
         r.Method(proto, "codePointAt", 1, static (in NativeArgs a) =>
         {
             var s = Str(a);
@@ -226,21 +228,55 @@ internal static class StringBuiltins
             var s = Str(a);
             uint lim = a[1].IsUndefined ? uint.MaxValue : Operations.ToUint32(realm, a[1]);
             var sep = Operations.ToString(realm, a[0]);   // before the limit check (observable)
-            var res = realm.NewArray();
-            if (lim == 0) return JsValue.FromObject(res);
-            if (a[0].IsUndefined) { res.Push(new JsValue(s)); return JsValue.FromObject(res); }
+            if (lim == 0) return JsValue.FromObject(realm.NewArray());
+            if (a[0].IsUndefined)
+            {
+                var single = JsArray.TakingItems(realm, new[] { new JsValue(s) });
+                return JsValue.FromObject(single);
+            }
             if (sep.Length == 0)
             {
-                for (int i = 0; i < s.Length && res.Length < lim; i++) res.Push(new JsValue(realm.CharString(s[i])));
-                return JsValue.FromObject(res);
+                int n = (int)Math.Min((uint)s.Length, lim);
+                if (n == 0) return JsValue.FromObject(realm.NewArray());
+                if (n > realm.MaxArrayLength) throw JsErrors.RangeError(realm, "Invalid array length");
+                realm.Vm.Tick(n);
+                var items = new JsValue[n];
+                for (int i = 0; i < n; i++) items[i] = new JsValue(realm.CharString(s[i]));
+                return JsValue.FromObject(JsArray.TakingItems(realm, items));
             }
-            int pos = 0;
+            if (sep.Length == 1)
+            {
+                char ch = sep[0];
+                var span = s.AsSpan();
+                int count = span.Count(ch);
+                long total = Math.Min((long)count + 1, lim);
+                if (total > realm.MaxArrayLength) throw JsErrors.RangeError(realm, "Invalid array length");
+                int n = (int)total;
+                if (n > 1) realm.Vm.Tick(n - 1);
+                var items = new JsValue[n];
+                int pos = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = i + 1 < n || count >= n ? span.Slice(pos).IndexOf(ch) : -1;
+                    if (idx < 0)
+                    {
+                        int rem = s.Length - pos;
+                        items[i] = new JsValue(rem == 0 ? "" : rem == 1 ? realm.CharString(s[pos]) : pos == 0 ? s : s.Substring(pos));
+                        break;
+                    }
+                    items[i] = new JsValue(idx == 0 ? "" : idx == 1 ? realm.CharString(s[pos]) : s.Substring(pos, idx));
+                    pos += idx + 1;
+                }
+                return JsValue.FromObject(JsArray.TakingItems(realm, items));
+            }
+            var res = realm.NewArray();
+            int cur = 0;
             while (res.Length < lim)
             {
-                int idx = sep.Length == 1 ? s.IndexOf(sep[0], pos) : s.IndexOf(sep, pos, StringComparison.Ordinal);
-                if (idx < 0) { res.Push(new JsValue(s.Substring(pos))); break; }
-                res.Push(new JsValue(s.Substring(pos, idx - pos)));
-                pos = idx + sep.Length;
+                int idx = s.IndexOf(sep, cur, StringComparison.Ordinal);
+                if (idx < 0) { res.PushDenseChecked(new JsValue(cur == 0 ? s : s.Substring(cur))); break; }
+                res.PushDenseChecked(new JsValue(idx == cur ? "" : s.Substring(cur, idx - cur)));
+                cur = idx + sep.Length;
                 realm.Vm.Tick();
             }
             return JsValue.FromObject(res);
@@ -295,27 +331,31 @@ internal static class StringBuiltins
             return JsValue.True;
         });
         Es2025Builtins.InstallString(r, proto);
-        // Annex B HTML methods
-        foreach (var (name, tag, attr) in new[]
-        {
-            ("anchor", "a", "name"), ("big", "big", ""), ("blink", "blink", ""), ("bold", "b", ""), ("fixed", "tt", ""),
-            ("fontcolor", "font", "color"), ("fontsize", "font", "size"), ("italics", "i", ""), ("link", "a", "href"),
-            ("small", "small", ""), ("strike", "strike", ""), ("sub", "sub", ""), ("sup", "sup", ""),
-        })
-        {
-            var f = r.MethodEager(proto, name, attr.Length > 0 ? 1 : 0, static (in NativeArgs a) =>
-            {
-                var (tag, attr) = ((string, string))a.Callee.State!;
-                var s = Str(a);
-                var sb = new StringBuilder("<").Append(tag);
-                if (attr.Length > 0)
-                    sb.Append(' ').Append(attr).Append("=\"").Append(Operations.ToString(a.Realm, a[0]).Replace("\"", "&quot;")).Append('"');
-                sb.Append('>').Append(s).Append("</").Append(tag).Append('>');
-                return new JsValue(sb.ToString());
-            });
-            f.State = (tag, attr);
-        }
+        // Annex B HTML methods (registered lazily so realms that never touch them allocate nothing)
+        r.Method(proto, "anchor", 1, static (in NativeArgs a) => HtmlWrap(a, "a", "name"));
+        r.Method(proto, "big", 0, static (in NativeArgs a) => HtmlWrap(a, "big", ""));
+        r.Method(proto, "blink", 0, static (in NativeArgs a) => HtmlWrap(a, "blink", ""));
+        r.Method(proto, "bold", 0, static (in NativeArgs a) => HtmlWrap(a, "b", ""));
+        r.Method(proto, "fixed", 0, static (in NativeArgs a) => HtmlWrap(a, "tt", ""));
+        r.Method(proto, "fontcolor", 1, static (in NativeArgs a) => HtmlWrap(a, "font", "color"));
+        r.Method(proto, "fontsize", 1, static (in NativeArgs a) => HtmlWrap(a, "font", "size"));
+        r.Method(proto, "italics", 0, static (in NativeArgs a) => HtmlWrap(a, "i", ""));
+        r.Method(proto, "link", 1, static (in NativeArgs a) => HtmlWrap(a, "a", "href"));
+        r.Method(proto, "small", 0, static (in NativeArgs a) => HtmlWrap(a, "small", ""));
+        r.Method(proto, "strike", 0, static (in NativeArgs a) => HtmlWrap(a, "strike", ""));
+        r.Method(proto, "sub", 0, static (in NativeArgs a) => HtmlWrap(a, "sub", ""));
+        r.Method(proto, "sup", 0, static (in NativeArgs a) => HtmlWrap(a, "sup", ""));
         r.StringProtoIterator = r.Method(proto, JsSymbol.Iterator, "[Symbol.iterator]", 0, static (in NativeArgs a) => JsValue.FromObject(new JsStringIterator(a.Realm, Str(a))));
+    }
+
+    private static JsValue HtmlWrap(in NativeArgs a, string tag, string attr)
+    {
+        var s = Str(a);
+        var sb = new StringBuilder("<").Append(tag);
+        if (attr.Length > 0)
+            sb.Append(' ').Append(attr).Append("=\"").Append(Operations.ToString(a.Realm, a[0]).Replace("\"", "&quot;")).Append('"');
+        sb.Append('>').Append(s).Append("</").Append(tag).Append('>');
+        return new JsValue(sb.ToString());
     }
 
     private static string ThisString(in NativeArgs a, string method)

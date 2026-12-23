@@ -477,20 +477,42 @@ internal sealed class JsArray : JsObject
     }
 
     /// <summary>Fast append used by array literals, push and builtins.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Push(JsValue v)
     {
         if (!Dense || !LengthWritable || !Extensible || Length >= uint.MaxValue - 1)
         {
-            SetIndex(Length, v, JsValue.FromObject(this));
+            PushFallback(v);
             return;
         }
-        if (Length >= (uint)Items.Length)
+        PushDenseChecked(in v);
+    }
+
+    /// <summary>Fast append when the caller has already verified Dense, LengthWritable, Extensible, and Length &lt; uint.MaxValue - 1.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void PushDenseChecked(in JsValue v)
+    {
+        uint len = Length;
+        var items = Items;
+        if (len < (uint)items.Length)
         {
-            if (ArrayQueue == null) GrowForPush();
-            if (ArrayQueue != null) { QueuePush(v); return; }
+            JsValue.Store(ref items[len], v);
+            Length = len + 1;
+            return;
         }
+        PushGrowSlow(v);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void PushGrowSlow(JsValue v)
+    {
+        if (ArrayQueue == null) GrowForPush();
+        if (ArrayQueue != null) { QueuePush(v); return; }
         JsValue.Store(ref Items[Length++], v);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void PushFallback(JsValue v) => SetIndex(Length, v, JsValue.FromObject(this));
 
     /// <summary>
     /// Appends every element of <paramref name="src"/> in one copy (array spread of a pristine array). False when the

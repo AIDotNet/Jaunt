@@ -133,6 +133,16 @@ internal sealed class Feedback
     public int InstanceSlots;
     /// <summary>"length" and "name" of the closures of a function with no "prototype", shared while none has redefined them (see <see cref="JsClosure"/>).</summary>
     public JsValue[]? SharedClosureSlots;
+    /// <summary>Per-realm invocation/loop hotness counter used by an attached <see cref="IJsJitRuntime"/>.</summary>
+    internal int Hotness;
+    /// <summary>Cached JIT-compiled native entry point for this function (null = interpreter).</summary>
+    internal JsJitEntry? JitEntry;
+    /// <summary>Optional unboxed numeric fast-call entry compiled by Tier 2 JIT.</summary>
+    internal Delegate? JitFastEntry;
+    /// <summary>Current JIT tier: 0 = interpreter, 1 = baseline, 2 = optimizing, 255 = disabled/unsupported.</summary>
+    internal byte JitTier;
+    /// <summary>Number of speculative deoptimizations observed for this function in this realm.</summary>
+    internal byte JitDeoptCount;
 
     public Feedback(FunctionTemplate t)
     {
@@ -407,6 +417,8 @@ internal sealed class JsBuiltin : JsFunctionObject
     public object? State;
     /// <summary>Set for host functions that start asynchronous host work (rejected in synchronous executions).</summary>
     public bool IsAsyncHost;
+    /// <summary>Sound, realm-independent intrinsic tag for JIT inlining (e.g. Math.sqrt, Array.prototype.push).</summary>
+    internal BuiltinIntrinsic IntrinsicId;
 
     public JsBuiltin(Realm realm, string name, int length, NativeFn fn, bool constructor = false, JsObject? proto = null)
         : base(realm, realm.FunctionShapeFor(proto ?? realm.FunctionPrototype), constructor ? 3 : 2)
@@ -414,9 +426,34 @@ internal sealed class JsBuiltin : JsFunctionObject
         Fn = fn;
         Constructor = constructor;
         IsRedirected = ReferenceEquals(fn, FunctionBuiltins.CallFn) || ReferenceEquals(fn, FunctionBuiltins.ApplyFn);
+        IntrinsicId = ResolveIntrinsic(fn);
         Name = name;
         Slots[0] = new JsValue(length);
         Slots[1] = new JsValue(name);
+    }
+
+    private static BuiltinIntrinsic ResolveIntrinsic(NativeFn fn)
+    {
+        if (ReferenceEquals(fn, ArrayBuiltins.PushFn)) return BuiltinIntrinsic.ArrayPush;
+        if (ReferenceEquals(fn, StringBuiltins.CharCodeAtFn)) return BuiltinIntrinsic.StringCharCodeAt;
+        if (ReferenceEquals(fn, MathBuiltins.SqrtFn)) return BuiltinIntrinsic.MathSqrt;
+        if (ReferenceEquals(fn, MathBuiltins.AbsFn)) return BuiltinIntrinsic.MathAbs;
+        if (ReferenceEquals(fn, MathBuiltins.FloorFn)) return BuiltinIntrinsic.MathFloor;
+        if (ReferenceEquals(fn, MathBuiltins.CeilFn)) return BuiltinIntrinsic.MathCeil;
+        if (ReferenceEquals(fn, MathBuiltins.TruncFn)) return BuiltinIntrinsic.MathTrunc;
+        if (ReferenceEquals(fn, MathBuiltins.RoundFn)) return BuiltinIntrinsic.MathRound;
+        if (ReferenceEquals(fn, MathBuiltins.SinFn)) return BuiltinIntrinsic.MathSin;
+        if (ReferenceEquals(fn, MathBuiltins.CosFn)) return BuiltinIntrinsic.MathCos;
+        if (ReferenceEquals(fn, MathBuiltins.LogFn)) return BuiltinIntrinsic.MathLog;
+        if (ReferenceEquals(fn, MathBuiltins.ExpFn)) return BuiltinIntrinsic.MathExp;
+        if (ReferenceEquals(fn, MathBuiltins.FroundFn)) return BuiltinIntrinsic.MathFround;
+        if (ReferenceEquals(fn, MathBuiltins.Clz32Fn)) return BuiltinIntrinsic.MathClz32;
+        if (ReferenceEquals(fn, MathBuiltins.ImulFn)) return BuiltinIntrinsic.MathImul;
+        if (ReferenceEquals(fn, MathBuiltins.PowFn)) return BuiltinIntrinsic.MathPow;
+        if (ReferenceEquals(fn, MathBuiltins.MinFn)) return BuiltinIntrinsic.MathMin;
+        if (ReferenceEquals(fn, MathBuiltins.MaxFn)) return BuiltinIntrinsic.MathMax;
+        if (ReferenceEquals(fn, MathBuiltins.Atan2Fn)) return BuiltinIntrinsic.MathAtan2;
+        return BuiltinIntrinsic.None;
     }
 
     public override bool IsConstructor => Constructor;
