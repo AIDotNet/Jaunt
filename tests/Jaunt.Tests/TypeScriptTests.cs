@@ -399,6 +399,54 @@ public sealed class TypeScriptTests
     }
 
     [Fact]
+    public void AssertionTypesEraseCompletelyOrRejectPartialTypes()
+    {
+        Assert.Equal(8, Evaluate("const x = 8;\nx as number | `5`;").AsInt32());
+        Assert.Equal(8, Evaluate("const x = 8;\nx satisfies number | `5`;").AsInt32());
+        Assert.Equal(1, Evaluate("const a = 1;\nconst y = a as keyof\n{x: number}\n;\ny;").AsInt32());
+        Assert.Equal("a", Evaluate("const key: keyof 'abc' = 'a'; key;").AsString());
+        Assert.Equal(1, Evaluate("const values = [1] as readonly number[]; values.length;").AsInt32());
+        Assert.Equal(7, Evaluate("type K = keyof\n{x: number}; type V = keyof 1; 7;").AsInt32());
+        Assert.Equal("axb", Evaluate("type T = `a${string}b`; const s: T = 'axb'; s;").AsString());
+    }
+
+    [Theory]
+    [InlineData("const x = 1; x as number | { [K in keyof X]: Y };")]
+    [InlineData("const x = 1; x satisfies number & { [K in keyof X]: Y };")]
+    [InlineData("const x = 1; x as import('./x').T;")]
+    [InlineData("const x = 1; x as typeof import('./x');")]
+    [InlineData("const x = 1; x as new () => object;")]
+    [InlineData("const x = 1; x as number extends string ? true : false;")]
+    [InlineData("const x = 1; x as number();")]
+    [InlineData("const x = 1; x as number?.toString;")]
+    [InlineData("const x = 1; x as number = 2;")]
+    [InlineData("const x = 1; x as number++;")]
+    [InlineData("const x = 1; x as number `x`;")]
+    public void UnsupportedAssertionTypesFailInsteadOfLeavingJavaScript(string source)
+    {
+        var error = Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source, TypeScript));
+        Assert.Equal("SyntaxError", error.Code);
+        Assert.Equal(1, error.Line);
+        Assert.True(error.Column > 0);
+    }
+
+    [Fact]
+    public void DefaultInitializersWithNestedGenericSignaturesErase()
+    {
+        Assert.Equal("9,8,x,2", Evaluate("""
+            function arrowDefault(a = (x: number): Map<string, number> => x, b: number = 9) { return a(b); }
+            function functionDefault(a = function (x: number): Map<string, number> { return x; }, b: number = 8) { return a(b); }
+            function genericArrow(a = <T, U>(x: T, y: U): [T, U] => [x, y], b: number = 2) { return a('x', b)[0] + ',' + b; }
+            [arrowDefault(), functionDefault(), genericArrow()].join();
+            """).AsString());
+        Assert.Equal(2, Evaluate("""
+            function g<T>(x: T): T { return x; }
+            function f(a = g<Array<number>>([1]).length, b: number = 2) { return b; }
+            f();
+            """).AsInt32());
+    }
+
+    [Fact]
     public void ErasureEmitsTheSameBytecodeAsUntypedJavaScript()
     {
         var typed = JsCompiler.CompileScript("""

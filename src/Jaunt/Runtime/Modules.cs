@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using Jaunt.Compiler;
 
 namespace Jaunt.Runtime;
@@ -234,38 +236,24 @@ internal static class Modules
         var engine = realm.Engine!;
         realm.Vm.EnqueueJob(new CallbackJob(r =>
         {
+            ThrowIfDynamicImportCancelled(r);
             var resolverObject = referrer?.Resolver ?? engine.DynamicModuleResolver ?? engine.Options.ModuleResolver;
-            var dynamicResolver = resolverObject as IJsDynamicModuleResolver ?? engine.DynamicModuleResolver;
             var (requestedSpecifier, attributes) = JsCompiler.SplitRequestKey(spec);
-            if (dynamicResolver is not null)
+            if (resolverObject is IJsDynamicModuleResolver dynamicResolver)
             {
+                var operation = engine.TrackDynamicImport(promise, out var cancellationToken);
+                Action<JsModuleSource?, Exception?> deliver = (source, error) =>
+                    DeliverDynamicImport(r, promise, cancellationToken, source, error, resolverObject, phase, requestedSpecifier, attributes);
+                Action<JsModuleSource?, Exception?> complete = (source, error) =>
+                    engine.CompleteDynamicImport(operation, source, error, deliver);
                 try
                 {
                     dynamicResolver.ResolveDynamicImport(requestedSpecifier, referrer?.Id, attributes,
                         phase switch { ModulePhase.Source => JsDynamicImportPhase.Source, ModulePhase.Defer => JsDynamicImportPhase.Defer, _ => JsDynamicImportPhase.Evaluation },
-                        engine.CurrentRoot?.Token ?? default,
-                        (source, error) =>
-                        {
-                            if (error is not null)
-                            {
-                                RejectDynamicImport(r, promise, error);
-                                return;
-                            }
-                            if (source is null)
-                            {
-                                promise.RejectWith(JsValue.FromObject(JsError.Create(r, ErrorKind.TypeError,
-                                    $"Cannot find module '{requestedSpecifier}'")));
-                                return;
-                            }
-                            try
-                            {
-                                JsEngine.CheckModuleType(source, new Dictionary<string, string>(attributes), dynamic: true);
-                                ContinueDynamicImport(r, promise, source, resolverObject, phase);
-                            }
-                            catch (Exception ex) { RejectDynamicImport(r, promise, ex); }
-                        });
+                        cancellationToken,
+                        complete);
                 }
-                catch (Exception ex) { RejectDynamicImport(r, promise, ex); }
+                catch (Exception ex) { complete(null, ex); }
                 return;
             }
 
@@ -275,6 +263,7 @@ internal static class Modules
                 {
                     // import.source(): only the requested module is loaded (not its dependencies), nothing is linked
                     var sm = engine.ResolveModuleForSourceImport(spec, referrer);
+                    ThrowIfDynamicImportCancelled(r);
                     promise.ResolveWith(JsValue.FromObject(GetModuleSource(r, sm) ?? throw NoModuleSource(r, sm)));
                     return;
                 }
@@ -286,9 +275,44 @@ internal static class Modules
         return JsValue.FromObject(promise);
     }
 
-    private static void ContinueDynamicImport(Realm realm, JsPromise promise, JsModuleSource source, object? resolver, ModulePhase phase)
+    private static void ThrowIfDynamicImportCancelled(Realm realm, CancellationToken cancellationToken = default)
+    {
+        var engine = realm.Engine;
+        if (engine?.DisposeRequested == true)
+            throw new JsTerminationException(TerminationKind.Interrupted, "Execution was interrupted.");
+        if (cancellationToken.IsCancellationRequested || engine?.CurrentRoot?.Token.IsCancellationRequested == true)
+            throw new JsTerminationException(TerminationKind.Cancelled, "Execution was cancelled.");
+    }
+
+    private static void DeliverDynamicImport(Realm realm, JsPromise promise, CancellationToken cancellationToken,
+        JsModuleSource? source, Exception? error, object? resolver, ModulePhase phase, string requestedSpecifier,
+        Dictionary<string, string> attributes)
+    {
+        ThrowIfDynamicImportCancelled(realm, cancellationToken);
+        if (error is not null)
+        {
+            RejectDynamicImport(realm, promise, error);
+            return;
+        }
+        if (source is null)
+        {
+            promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.TypeError,
+                $"Cannot find module '{requestedSpecifier}'")));
+            return;
+        }
+        try
+        {
+            JsEngine.CheckModuleType(source, new Dictionary<string, string>(attributes), dynamic: true);
+            ContinueDynamicImport(realm, promise, source, resolver, phase, cancellationToken);
+        }
+        catch (Exception ex) { RejectDynamicImport(realm, promise, ex); }
+    }
+
+    private static void ContinueDynamicImport(Realm realm, JsPromise promise, JsModuleSource source, object? resolver, ModulePhase phase,
+        CancellationToken cancellationToken = default)
     {
         var engine = realm.Engine!;
+        ThrowIfDynamicImportCancelled(realm, cancellationToken);
         if (phase == ModulePhase.Source)
         {
             var module = engine.ResolveModuleForSourceImport(source, resolver);
@@ -296,6 +320,7 @@ internal static class Modules
             return;
         }
         var linked = engine.LinkDynamicImport(source, resolver);
+        ThrowIfDynamicImportCancelled(realm, cancellationToken);
         if (phase == ModulePhase.Defer)
         {
             var dependencies = GatherAsynchronousTransitiveDependencies(linked);
@@ -325,12 +350,9 @@ internal static class Modules
                 var kind = compile.Code is "ModuleNotFound" or "ModuleTypeMismatch" ? ErrorKind.TypeError : ErrorKind.SyntaxError;
                 promise.RejectWith(JsValue.FromObject(JsError.Create(realm, kind, compile.Message)));
                 break;
-            case OperationCanceledException:
-                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.Error, "Dynamic import was cancelled.")));
-                break;
             default:
-                promise.RejectWith(JsValue.FromObject(JsError.Create(realm, ErrorKind.TypeError, error.Message)));
-                break;
+                ExceptionDispatchInfo.Capture(error).Throw();
+                throw error;
         }
     }
 

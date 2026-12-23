@@ -383,6 +383,8 @@ public sealed partial class JsEngine
         public required RootState Root;
         public required JsPromise Promise;
         public bool Completed;
+        /// <summary>Set once by the first asynchronous completion of a dynamic import (see <see cref="TrackDynamicImport"/>).</summary>
+        public int CompletionClaimed;
     }
 
     private readonly ConcurrentQueue<Action> _completions = new();
@@ -397,6 +399,43 @@ public sealed partial class JsEngine
     internal void ProcessCompletions(RootState root)
     {
         while (_completions.TryDequeue(out var c)) c();
+    }
+
+    /// <summary>Tracks an asynchronous dynamic-import resolution as pending host work of the active root.</summary>
+    internal HostOperation TrackDynamicImport(JsPromise promise, out CancellationToken cancellationToken)
+    {
+        var root = _root ?? throw new InvalidOperationException("A dynamic import requires an active execution.");
+        root.OpsCts ??= CancellationTokenSource.CreateLinkedTokenSource(root.Token);
+        var operation = new HostOperation { Root = root, Promise = promise };
+        root.PendingOps.Add(operation);
+        cancellationToken = root.OpsCts.Token;
+        return operation;
+    }
+
+    /// <summary>
+    /// Delivers a dynamic-import resolver completion from any thread: the first call wins, and delivery is queued onto
+    /// the engine's completion queue so it runs on the engine thread at the next completion checkpoint. Late
+    /// completions of closed roots or disposed/faulted engines are dropped.
+    /// </summary>
+    internal void CompleteDynamicImport(HostOperation operation, JsModuleSource? source, Exception? error,
+        Action<JsModuleSource?, Exception?> deliver)
+    {
+        if (Interlocked.Exchange(ref operation.CompletionClaimed, 1) != 0) return;
+        if (operation.Root.Closed || Volatile.Read(ref _state) is StateDisposed or StateFaulted)
+        {
+            operation.Completed = true;
+            return;
+        }
+        Post(() =>
+        {
+            if (operation.Completed || operation.Root.Closed || Volatile.Read(ref _state) is StateDisposed or StateFaulted)
+            {
+                operation.Completed = true;
+                return;
+            }
+            operation.Completed = true;
+            deliver(source, error);
+        });
     }
 
     internal bool IsAsyncExecution => _root is { Mode: JsExecutionMode.Async };

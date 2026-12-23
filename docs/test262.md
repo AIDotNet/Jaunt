@@ -57,9 +57,9 @@ or ICU 76+ Chinese calendar results (and one test comparing Intl's ICU Hebrew ca
 with an `icu<78` prefix in `tools/Jaunt.Test262/known-failures.txt`, which `tools/Jaunt.Test262/check-results.py`
 (used by CI) applies according to the ICU version the run reports.
 
-Other runtimes: CI runs the full scope on CoreCLR .NET 8 as well (see below). With 10 threads on a loaded machine one
+Other runtimes: CI runs the suite on CoreCLR .NET 10 (see below). With 10 threads on a loaded machine one
 throw-heavy test (`decodeURI/S15.1.3.1_A1.11_T1`, ~65k `URIError`s) can exceed the 10 s per-test limit, because CLR
-exceptions are several times slower on .NET 8; `--retry-timeouts` reruns such files alone. `.github/workflows/verify.yml` runs the suite on Linux x64 (ICU 74),
+exceptions are several times slower on .NET 10; `--retry-timeouts` reruns such files alone. `.github/workflows/verify.yml` runs the suite on Linux x64 (ICU 74),
 Windows x64 (system ICU 77) and macOS ARM64 (ICU 76) for both runtimes; all three pass, judged by
 `tools/Jaunt.Test262/check-results.py` against the reviewed `known-failures.txt`.
 

@@ -6,15 +6,15 @@ namespace Jaunt.Tests;
 /// <summary>ShadowRealm (callable boundary, importValue) and decorators (2023-05 semantics, auto-accessors).</summary>
 public class ShadowRealmDecoratorTests
 {
-    private static JsEngine NewEngine(IJsModuleResolver? resolver = null, bool enableDecorators = false) =>
+    private static JsEngine NewEngine(IJsModuleResolver? resolver = null, bool? enableDecorators = null) =>
         new(new JsEngineOptions
         {
             ModuleResolver = resolver,
             Limits = new JsLimits { Timeout = TimeSpan.FromSeconds(10) },
-            CompileOptions = new JsCompileOptions { EnableDecorators = enableDecorators },
+            CompileOptions = enableDecorators is { } decorators ? new JsCompileOptions { EnableDecorators = decorators } : new JsCompileOptions(),
         });
 
-    private static string Eval(string src, bool enableDecorators = false)
+    private static string Eval(string src, bool? enableDecorators = null)
     {
         using var e = NewEngine(enableDecorators: enableDecorators);
         return e.Evaluate(src).ToString();
@@ -75,18 +75,19 @@ public class ShadowRealmDecoratorTests
     [InlineData("@dec class A { @dec x = 1; }")]
     [InlineData("class A { @dec x = 1; }")]
     [InlineData("class A { @dec m() {} }")]
-    public void DecoratorsAreDisabledByDefault(string source)
+    public void DecoratorsCanBeDisabled(string source)
     {
-        Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source));
+        Assert.NotNull(JsCompiler.CompileScript(source));
+        Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source, new JsCompileOptions { EnableDecorators = false }));
     }
 
     [Fact]
-    public void DecoratorParserCacheRespectsOptIn()
+    public void DecoratorParserCacheRespectsOption()
     {
         const string source = "@dec class A {}";
-        Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source));
-        JsCompiler.CompileScript(source, new JsCompileOptions { EnableDecorators = true });
-        Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source));
+        Assert.NotNull(JsCompiler.CompileScript(source));
+        Assert.Throws<JsCompileException>(() => JsCompiler.CompileScript(source, new JsCompileOptions { EnableDecorators = false }));
+        Assert.NotNull(JsCompiler.CompileScript(source));
     }
 
     [Theory]
@@ -135,5 +136,5 @@ public class ShadowRealmDecoratorTests
     [InlineData("class C {} C[Symbol.metadata] === undefined && typeof Symbol.metadata", "symbol")]
     [InlineData("class C { @((v, c) => { c.metadata.k = 1; }) m() {} } var d = Object.getOwnPropertyDescriptor(C, Symbol.metadata); [d.writable, d.enumerable, d.configurable, d.value.k].join()", "true,true,true,1")]
     [InlineData("var D = class {}; @(() => D) class C { @((v, c) => { c.metadata.k = 2; }) m() {} } [Object.hasOwn(D, Symbol.metadata), D[Symbol.metadata].k].join()", "true,2")]
-    public void Decorators(string src, string expected) => Assert.Equal(expected, Eval(src, enableDecorators: true));
+    public void Decorators(string src, string expected) => Assert.Equal(expected, Eval(src));
 }

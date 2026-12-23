@@ -37,7 +37,7 @@ public sealed class JsException : Exception
             {
                 var n = o.Get("name");
                 if (n.IsString) name = n.AsStringUnchecked;
-                else if (o is not JsError && o.Get("constructor") is { IsObject: true } c && c.AsObjectUnchecked.Get("name") is { IsString: true } cn)
+                else if (o is not JsError && o.Get("constructor") is { IsObject: true } c && c.AsObjectUnchecked.Get("name") is { IsString: true } cn && cn.AsStringUnchecked.Length > 0)
                     name = cn.AsStringUnchecked;
                 var m = o.Get("message");
                 if (m.IsString) message = m.AsStringUnchecked;
@@ -62,8 +62,9 @@ public sealed class JsException : Exception
 
         var error = o as JsError;
         var name = Text(o, "name");
-        if (error != null && (name == null || name == "Error")) name = error.Name;
-        if (name == null && ReadData(o, "constructor").Ref is JsObject ctor) name = Text(ctor, "name");
+        if (error != null && (name == null || name == "Error") && error.Name.Length > 0) name = error.Name;
+        if (name == null && ReadData(o, "constructor").Ref is JsObject ctor && Text(ctor, "name") is { Length: > 0 } ctorName)
+            name = ctorName;
         var message = Text(o, "message") ?? error?.MessageText;
         if (error == null && string.IsNullOrEmpty(message))
         {

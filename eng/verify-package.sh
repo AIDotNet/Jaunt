@@ -2,10 +2,10 @@
 # Package gate: checks what a .nupkg contains, then installs it into a fresh project outside this repository and runs
 # JavaScript plus source-generated bindings, the same way a NuGet consumer would.
 # Usage: eng/verify-package.sh <directory holding Jaunt.*.nupkg>
-# Env:   TFMS  target frameworks to run (default: "net8.0 net10.0 net11.0"; each needs its runtime installed)
+# Env:   TFMS  target frameworks to run (default: "net10.0 net11.0"; each needs its runtime installed)
 set -euo pipefail
 PKG_DIR="$(cd "${1:?usage: verify-package.sh <package-directory>}" && pwd)"
-TFMS="${TFMS:-net8.0 net10.0 net11.0}"
+TFMS="${TFMS:-net10.0 net11.0}"
 
 shopt -s nullglob
 packages=("$PKG_DIR"/Jaunt.[0-9]*.nupkg)
@@ -15,7 +15,7 @@ version="$(basename "$nupkg" .nupkg)"; version="${version#Jaunt.}"
 echo "=== $(basename "$nupkg")"
 
 entries="$(unzip -Z1 "$nupkg")"
-for expected in lib/net8.0/Jaunt.dll lib/net10.0/Jaunt.dll lib/net11.0/Jaunt.dll analyzers/dotnet/cs/Jaunt.Generators.dll \
+for expected in lib/net10.0/Jaunt.dll lib/net11.0/Jaunt.dll analyzers/dotnet/cs/Jaunt.Generators.dll \
                 README.md THIRD_PARTY_NOTICES.md contentFiles/any/any/Jaunt.THIRD_PARTY_NOTICES.md; do
   if ! grep -qxF "$expected" <<<"$entries"; then echo "FAIL: $expected is missing from the package"; exit 1; fi
 done
@@ -32,7 +32,7 @@ if [ "${#jit_packages[@]}" -eq 1 ]; then
   jit_nupkg="${jit_packages[0]}"
   echo "=== $(basename "$jit_nupkg")"
   jit_entries="$(unzip -Z1 "$jit_nupkg")"
-  for expected in lib/net8.0/Jaunt.Jit.dll lib/net10.0/Jaunt.Jit.dll lib/net11.0/Jaunt.Jit.dll \
+  for expected in lib/net10.0/Jaunt.Jit.dll lib/net11.0/Jaunt.Jit.dll \
                   README.md THIRD_PARTY_NOTICES.md contentFiles/any/any/Jaunt.Jit.THIRD_PARTY_NOTICES.md; do
     if ! grep -qxF "$expected" <<<"$jit_entries"; then echo "FAIL: $expected is missing from Jaunt.Jit package"; exit 1; fi
   done

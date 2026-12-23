@@ -130,6 +130,7 @@ internal sealed class TypeScriptEraser
 
     private static TypeScriptEraseException BudgetError(string code, string text, int offset) => new(code, text, offset);
     private TypeScriptEraseException DepthError(int i) => BudgetError("NestingTooDeep", "Source nesting is too deep to compile safely.", Start(i));
+    private TypeScriptEraseException UnsupportedType(int i) => BudgetError("SyntaxError", "Unsupported TypeScript type syntax.", i < Count ? Start(i) : _source.Length);
 
     private void Account(int nodes, int i)
     {
@@ -194,15 +195,26 @@ internal sealed class TypeScriptEraser
     {
         Work(c.Index);
         if (depth > _maxDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw DepthError(c.Index);
-        if (At(c, "|") || At(c, "&")) Next(ref c);
-        if (!TypeAtom(ref c, depth, assertion)) return false;
+        bool leading = At(c, "|") || At(c, "&");
+        if (leading) Next(ref c);
+        int atom = c.Index;
+        if (!TypeAtom(ref c, depth, assertion))
+        {
+            if (assertion && leading) throw UnsupportedType(atom);
+            return false;
+        }
         while (At(c, "|") || At(c, "&"))
         {
-            // In an assertion the same punctuators can be JS operators. If the RHS cannot
-            // start a type, leave the operator for Acornima instead of rejecting the assertion.
             var tail = c;
             Next(ref tail);
-            if (!TypeAtom(ref tail, depth, assertion)) return assertion;
+            atom = tail.Index;
+            if (!TypeAtom(ref tail, depth, assertion))
+            {
+                // In an assertion `|`/`&` cannot fall back to JavaScript operators: leaving
+                // the RHS would turn unsupported type syntax into executable code.
+                if (assertion) throw UnsupportedType(atom);
+                return false;
+            }
             c = tail;
             Work(c.Index);
         }
@@ -214,13 +226,17 @@ internal sealed class TypeScriptEraser
         Work(c.Index);
         if (c.Index >= Count || c.Part != 0) return false;
         c.Nodes++;
-        if ((At(c, "keyof") || At(c, "readonly") || At(c, "typeof"))
-            && (Name(c.Index + 1) || At(c.Index + 1, "[") || At(c.Index + 1, "(")))
+        if (At(c, "keyof") || At(c, "readonly") || At(c, "typeof"))
         {
             Next(ref c);
+            int operand = c.Index;
             // Prefix chains are a recursion source independently of delimiter nesting.
             if (depth >= _maxDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw DepthError(c.Index);
-            if (!TypeAtom(ref c, depth + 1, assertion)) return false;
+            if (!TypeAtom(ref c, depth + 1, assertion))
+            {
+                if (assertion) throw UnsupportedType(operand);
+                return false;
+            }
         }
         else if (Eat(ref c, "-"))
         {
@@ -262,20 +278,44 @@ internal sealed class TypeScriptEraser
         {
             if (!TypeMembers(ref c, depth + 1)) return false;
         }
+        else if (Kind(c.Index, TypeScriptTokenKind.TemplateStart))
+        {
+            if (!TemplateType(ref c, depth)) return false;
+        }
+        else if (At(c, "unique"))
+        {
+            var unique = c;
+            Next(ref unique);
+            if (!EatName(ref unique) || !_tokens[unique.Index - 1].Is(_source, "symbol")) return false;
+            c = unique;
+        }
+        else if (At(c, "import") || At(c, "new") || At(c, "infer")
+            || At(c, "abstract") && At(c.Index + 1, "new"))
+        {
+            return false;
+        }
         else
         {
+            int name = c.Index;
             if (!EatName(ref c)) return false;
+            bool qualified = false;
             while (Eat(ref c, "."))
             {
                 Work(c.Index);
                 c.Nodes++;
                 if (!EatName(ref c)) return false;
+                qualified = true;
             }
-            if (At(c, "<") && !(assertion && LineBefore(c.Index)))
+            bool primitive = !qualified && IsPrimitiveTypeName(_tokens[name].Text(_source));
+            if (!primitive && At(c, "<") && !(assertion && LineBefore(c.Index)))
             {
                 var args = c;
-                if (TypeArguments(ref args, depth + 1)) c = args;
-                else if (!assertion) return false;
+                if (!TypeArguments(ref args, depth + 1))
+                {
+                    if (assertion) throw UnsupportedType(c.Index);
+                    return false;
+                }
+                c = args;
             }
         }
         while (At(c, "[") && !LineBefore(c.Index))
@@ -283,12 +323,56 @@ internal sealed class TypeScriptEraser
             Work(c.Index);
             var index = c;
             Next(ref index);
-            if (!Eat(ref index, "]") && (!Type(ref index, depth + 1) || !Eat(ref index, "]"))) break;
+            if (!Eat(ref index, "]") && (!Type(ref index, depth + 1) || !Eat(ref index, "]")))
+            {
+                if (assertion) throw UnsupportedType(c.Index);
+                break;
+            }
             index.Nodes++;
             c = index;
         }
         return true;
     }
+
+    private bool TemplateType(ref Cursor c, int depth)
+    {
+        int start = c.Index;
+        if (start >= Count || !Kind(start, TypeScriptTokenKind.TemplateStart)) return false;
+        int end = _pair[start];
+        if (end <= start || !Kind(end, TypeScriptTokenKind.TemplateEnd)) return false;
+        int nodes = 0;
+        int p = start + 1;
+        while (p < end)
+        {
+            Work(p);
+            if (Kind(p, TypeScriptTokenKind.TemplateExpressionStart))
+            {
+                int close = _pair[p];
+                if (close <= p || close >= end) return false;
+                var inner = new Cursor(p + 1);
+                if (!Type(ref inner, depth + 1) || inner.Part != 0 || inner.Index != close) return false;
+                nodes += inner.Nodes;
+                p = close + 1;
+            }
+            else if (Kind(p, TypeScriptTokenKind.TemplateText))
+            {
+                p++;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        if (p != end) return false;
+        c.Index = end + 1;
+        c.Part = 0;
+        c.Nodes += nodes;
+        return true;
+    }
+
+    private static bool IsPrimitiveTypeName(ReadOnlySpan<char> name) => name is "any" or "unknown" or "never" or "void"
+        or "null" or "undefined" or "boolean" or "number" or "string" or "bigint" or "symbol" or "object"
+        or "this" or "true" or "false";
 
     // Starts just inside `(`, consumes `)`; these are type signatures, not executable parameter lists.
     private bool TypeSignature(ref Cursor c, int depth)
@@ -501,20 +585,66 @@ internal sealed class TypeScriptEraser
 
     private int SkipInitializer(int i, int close)
     {
-        for (; i < close && !At(i, ","); i = PastGroup(i))
+        while (i < close && !At(i, ","))
         {
             Work(i);
             if (At(i, "<"))
             {
-                var args = new Cursor(i);
                 bool prefix = !CanEndExpression(i - 1);
-                if (TypeArguments(ref args, 1) && args.Part == 0 && (prefix || At(args, "("))) i = args.Index - 1;
+                if (prefix)
+                {
+                    var parameters = new Cursor(i);
+                    if (TypeParameters(ref parameters, 1) && parameters.Part == 0
+                        && parameters.Index < close && At(parameters, "("))
+                    {
+                        i = parameters.Index;
+                        continue;
+                    }
+                    var angleAssertion = new Cursor(i + 1);
+                    if (Type(ref angleAssertion, 1) && Greater(ref angleAssertion) && angleAssertion.Part == 0
+                        && angleAssertion.Index < close && ExpressionStart(angleAssertion.Index))
+                    {
+                        i = angleAssertion.Index;
+                        continue;
+                    }
+                }
+                else
+                {
+                    var args = new Cursor(i);
+                    if (TypeArguments(ref args, 1) && args.Part == 0
+                        && args.Index < close && At(args, "("))
+                    {
+                        i = args.Index;
+                        continue;
+                    }
+                }
             }
             else if ((At(i, "as") || At(i, "satisfies")) && CanEndExpression(i - 1) && !LineBefore(i))
             {
                 var type = new Cursor(i + 1);
-                if (Type(ref type, 1, assertion: true) && type.Part == 0) i = type.Index - 1;
+                if (Type(ref type, 1, assertion: true) && type.Part == 0 && type.Index <= close)
+                {
+                    i = type.Index;
+                    continue;
+                }
             }
+            else if (At(i, "(") && _pair[i] > i)
+            {
+                // A nested arrow/function can have a return type with generic commas before
+                // its `=>` or body. Those commas do not separate outer parameters.
+                int after = _pair[i] + 1;
+                if (At(after, ":"))
+                {
+                    var returnType = new Cursor(after + 1);
+                    if (Type(ref returnType, 1) && returnType.Part == 0 && returnType.Index < close
+                        && (At(returnType, "=>") || At(returnType, "{")))
+                    {
+                        i = returnType.Index;
+                        continue;
+                    }
+                }
+            }
+            i = PastGroup(i);
         }
         return i;
     }
@@ -606,7 +736,18 @@ internal sealed class TypeScriptEraser
     {
         var c = new Cursor(i + 1);
         if (At(i, "as") && Eat(ref c, "const")) c.Nodes++;
-        else if (!Type(ref c, 1, assertion: true)) { next = i; return false; }
+        else
+        {
+            int first = c.Index;
+            if (!Type(ref c, 1, assertion: true))
+            {
+                if (IsUnsupportedTypeStart(first)) throw UnsupportedType(first);
+                next = i;
+                return false;
+            }
+            if (At(c, "extends")) throw UnsupportedType(c.Index);
+        }
+        if (!ValidAssertionContinuation(c, out int bad)) throw UnsupportedType(bad);
         Apply(new Edit(i, c, KeepLines: false));
         PreserveNonDirective(previous, i);
         int end = Position(c);
@@ -618,6 +759,53 @@ internal sealed class TypeScriptEraser
             _output![end - 1] = ';';
         RecordExpressionEnd(previous, end);
         next = NextToken(c);
+        return true;
+    }
+
+    private bool IsUnsupportedTypeStart(int index)
+    {
+        if ((uint)index >= (uint)Count) return false;
+        if (At(index, "import") || At(index, "new") || At(index, "infer")
+            || At(index, "keyof") || At(index, "readonly") || At(index, "typeof")
+            || At(index, "abstract") && At(index + 1, "new")
+            || At(index, "unique") && !At(index + 1, "symbol")
+            || At(index, "{") || Kind(index, TypeScriptTokenKind.TemplateStart))
+            return true;
+        return false;
+    }
+
+    private bool ValidAssertionContinuation(Cursor c, out int bad)
+    {
+        int index = c.Index;
+        bad = index;
+        if ((uint)index >= (uint)Count) return true;
+        if (c.Part != 0)
+        {
+            // A closing `>` can be peeled from a compound token such as `>=` or `>>=`.
+            // Validate the remaining suffix as the operator that follows the assertion.
+            var suffix = _tokens[index].Text(_source)[c.Part..];
+            if (suffix.SequenceEqual(">") || suffix.SequenceEqual(">=") || suffix.SequenceEqual(">>") || suffix.SequenceEqual(">>>"))
+                return true;
+            if (!suffix.SequenceEqual("=")) return false;
+            int next = index + 1;
+            if ((uint)next >= (uint)Count) return false;
+            var text = _tokens[next].Text(_source);
+            if (text.Length is < 1 or > 2) return false;
+            for (int p = 0; p < text.Length; p++)
+            {
+                if (text[p] != '=') return false;
+            }
+            return true;
+        }
+        if (At(index, "=") || At(index, "+=") || At(index, "-=") || At(index, "*=") || At(index, "/=")
+            || At(index, "%=") || At(index, "**=") || At(index, "<<=") || At(index, ">>=") || At(index, ">>>=")
+            || At(index, "&=") || At(index, "|=") || At(index, "^=") || At(index, "&&=") || At(index, "||=")
+            || At(index, "??=") || At(index, "=>") || At(index, ".") || At(index, "?."))
+            return false;
+        if (LineBefore(index)) return true;
+        if (At(index, "(") || At(index, "[") || Kind(index, TypeScriptTokenKind.TemplateStart)
+            || At(index, "++") || At(index, "--"))
+            return false;
         return true;
     }
 

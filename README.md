@@ -1,16 +1,16 @@
-# Jaunt.X
-Jaunt.X is a fork project of the Jaunt (js engine by c# AOT) to support JSON/JSON5/JSONL/DocNode/TypeScript.
+# Jaunt 扩展语法
+Jaunt 支持 JSON/JSON5/JSONL/DocNode 根输入和可选的 TypeScript 编译期语法擦除。
 
-## 分支扩展的目标
+## 扩展目标
 
-Jaunt.X 扩展的目标是面向AI和数据的动态可计算语言，也是面向声明式文档节点的JavaScript/JSON/JSON5超集扩展。
+扩展的目标是面向 AI 和数据的动态可计算语言，也是面向声明式文档节点的 JavaScript/JSON/JSON5 超集扩展。
 
-Jaunt.X 保持为 JavaScript、JSON 和 JSON5 的严格超集：这些格式的输入都可以直接解析运行；ShoneJS 的扩展语法不保证能被它们反向解析。JavaScript 的对象字段使用 `:`，对象简写和解构默认值遵循 JavaScript 规则，语句分号遵循 JavaScript 的自动插入规则。
+Jaunt 保持为 JavaScript、JSON 和 JSON5 的严格超集：这些格式的输入都可以直接解析运行；扩展语法不保证能被它们反向解析。JavaScript 的对象字段使用 `:`，对象简写和解构默认值遵循 JavaScript 规则，语句分号遵循 JavaScript 的自动插入规则。
 
-## 分支扩展主要内容
+## 扩展主要内容
 
 - 支持 JSON/JSON5、JSONL 和 DOCNODE 根输入；增加实验性 Wasm 支持和 Intl 回归覆盖。
-- 增加可选的 Stage 3 装饰器语法，改进抛出值诊断并补充相关回归。
+- 支持 Stage 3 装饰器语法（可通过 `EnableDecorators` 关闭），改进抛出值诊断并补充相关回归。
 - 支持由宿主异步解析动态导入。
 - 修复大数调用非十进制 `toString(radix)` 时的格式化。
 - 在编译期兼容 TypeScript 语法。
@@ -23,7 +23,7 @@ const a = { "x": 1, "y": 2 };
 const b = { x: 1, y: 2 };
 ```
 
-Jaunt.X 支持直接读取带花括号的根对象及根数组。根对象中的字段遵循 JSON/JSON5 及 JavaScript 对象字面量语法。独立的花括号根对象会作为对象解析；其他位置的花括号仍遵循 JavaScript 的语句块和表达式语法。
+Jaunt 支持直接读取带花括号的根对象及根数组。根对象中的字段遵循 JSON/JSON5 及 JavaScript 对象字面量语法。独立的花括号根对象会作为对象解析；其他位置的花括号仍遵循 JavaScript 的语句块和表达式语法。
 
 | 根输入 | 结果 |
 |---|---|
@@ -42,7 +42,7 @@ Jaunt.X 支持直接读取带花括号的根对象及根数组。根对象中的
 
 ## JSON5 常用语法
 
-Jaunt.X 表达式支持单行和块注释、裸键、单引号字符串、反斜杠续行、对象和数组尾逗号、十六进制数、显式正号、`.5`、`1.`、`Infinity` 和 `NaN`。
+Jaunt 表达式支持单行和块注释、裸键、单引号字符串、反斜杠续行、对象和数组尾逗号、十六进制数、显式正号、`.5`、`1.`、`Infinity` 和 `NaN`。
 
 ```js
 const config = {
@@ -57,7 +57,7 @@ JSON5 风格的对象和数组可直接传给 `Evaluate`。`JSON.parse` 仍严�
 
 ## 声明式文档节点
 
-节点是可求值的 Jaunt.X 表达式。`panel {}` 生成 `{ type: 'panel' }`，`button.save {}` 生成 `{ type: 'button', name: 'save' }`。类型名、实例名和字段名都可以用标识符或引号字符串，节点最多有一个用点号引入的实例名。
+节点是可求值的 Jaunt 表达式。`panel {}` 生成 `{ type: 'panel' }`，`button.save {}` 生成 `{ type: 'button', name: 'save' }`。类型名、实例名和字段名都可以用标识符或引号字符串，节点最多有一个用点号引入的实例名。
 
 | 写法 | 含义 |
 |---|---|
@@ -106,7 +106,7 @@ panel {
 
 ## TypeScript 语法兼容（编译期）
 
-Jaunt.X 默认按 JavaScript 编译；文件名和扩展名不会启用 TypeScript。显式启用后，可以编译脚本和 ES 模块，或让宿主的 `JsEngine.Evaluate` 使用同一选项：
+Jaunt 默认按 JavaScript 编译；文件名和扩展名不会启用 TypeScript。显式启用后，可以编译脚本和 ES 模块，或让宿主的 `JsEngine.Evaluate` 使用同一选项：
 
 ```csharp
 var ts = new JsCompileOptions { EnableTypeScript = true, SourceName = "example.ts" };
@@ -117,13 +117,13 @@ using var engine = new JsEngine(new JsEngineOptions { CompileOptions = ts });
 var answer = engine.Evaluate(script).AsInt32();
 var next = engine.Evaluate("const next: number = 43; next;").AsInt32();
 ```
- Jaunt.X 只擦除支持的类型语法，不做类型检查、类型推断或类型驱动的运行时代码生成。支持常见变量和解构注解、函数签名与箭头、接口与类型别名、函数泛型与泛型调用、类型断言、`satisfies` 和同一行的后缀 `!`。显式的 `import type` / `export type` 不产生运行时模块请求；命名列表内的 `type` 项会被移除，值项及原有模块请求仍保留，即使列表变空也一样。不根据用法猜测哪些导入仅用于类型。
+Jaunt 只擦除支持的类型语法，不做类型检查、类型推断或类型驱动的运行时代码生成。支持常见变量和解构注解、函数签名与箭头、接口与类型别名、函数泛型与泛型调用、类型断言、`satisfies` 和同一行的后缀 `!`。显式的 `import type` / `export type` 不产生运行时模块请求；命名列表内的 `type` 项会被移除，值项及原有模块请求仍保留，即使列表变空也一样。不根据用法猜测哪些导入仅用于类型。
 
 这不是完整的 TypeScript 编译器：不支持 `enum`（含 `const enum`）、带值的 `namespace`、构造器参数属性、TypeScript 专用装饰器、TSX 等。开启后，脚本也不再走 JSON/JSON5、JSONL 或 DOCNODE 根输入捷径。`eval`、`Function` 和 ShadowRealm 的运行时字符串编译仍只接受 JavaScript。诊断定位到原文，默认的 `RetainSource` 保留原始函数文本。
 
 # Jaunt
 
-A fully managed, **NativeAOT-compatible** JavaScript engine for .NET 8 / .NET 10 / .NET 11, built for
+A fully managed, **NativeAOT-compatible** JavaScript engine for .NET 10 / .NET 11, built for
 embedded scripts, rules and plugins: low host-boundary cost, shareable compiled code, isolated realms, budgeted
 execution and explicit, reflection-free data mapping.
 
@@ -200,7 +200,7 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 
 | Path | Content |
 | --- | --- |
-| `src/Jaunt` | the engine (`net8.0;net10.0`, plus `net11.0` when built with the .NET 11 SDK) |
+| `src/Jaunt` | the engine (`net10.0`, plus `net11.0` when built with the .NET 11 SDK) |
 | `src/Jaunt.Jit` | optional tiered IL JIT compiler (`Tier 1 Baseline`, `Tier 2 Type-Specialized`, `OSR`, unboxed `FastCall`); CoreCLR opt-in while keeping `Jaunt` 100% NativeAOT (see [`docs/jit.md`](docs/jit.md)) |
 | `src/Jaunt.Generators` | Roslyn source generator for DTO bindings (diagnostics `JAUNT001`–`JAUNT005`) |
 | `tests/Jaunt.Tests` | xUnit: language semantics, API contracts, limits, isolation, modules, async, DTO/JSON, generator |
@@ -210,7 +210,7 @@ Errors: `JsCompileException` (with code/line/column), `JsException` (JS throw; e
 | `bench/deep` | deep-suite reference and chart renderer (`run.sh`, `render_charts.py`): tail latency, memory/GC, concurrency, compile scaling, host boundary, limits, soak |
 | `bench/cross` | shared workload corpus, cross-engine protocol (`dotnet/CrossProtocol.cs`), `run.sh` (Jaunt/Jint/MoeJS) and `aot-vs-jit.sh` (NativeAOT vs JIT) |
 | `tools/Jaunt.Test262` | test262 runner (pinned revision, feature-manifest skips, per-variant results) |
-| `eng/verify-aot.sh` | publishes the AOT host for net8.0/net10.0/net11.0, writes **new** JS after publishing, runs the native binaries |
+| `eng/verify-aot.sh` | publishes the AOT host for net10.0/net11.0, writes **new** JS after publishing, runs the native binaries |
 | `eng/verify-package.sh` | checks a `.nupkg` and installs it into a fresh consumer project that runs JS and the bundled generator |
 | `docs/` | feature manifest, benchmark and conformance reports |
 

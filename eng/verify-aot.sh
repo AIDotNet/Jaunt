@@ -28,7 +28,6 @@ publish() { # tfm workdir(for global.json selection) required(1|0)
   rm -f "$log"
 }
 
-publish net8.0 "$ROOT" 1
 publish net10.0 "$ROOT" 1
 if [ -f "$ROOT/eng/sdk11/global.json" ]; then publish net11.0 "$ROOT/eng/sdk11" "${REQUIRE_NET11:-0}"; fi
 
@@ -101,7 +100,7 @@ EOF
 
 status=0
 ran=0
-for tfm in net8.0 net10.0 net11.0; do
+for tfm in net10.0 net11.0; do
   bin="$OUT/$tfm/Jaunt.AotHost"
   [ -f "$bin.exe" ] && bin="$bin.exe"   # Windows RIDs
   [ -f "$bin" ] || continue

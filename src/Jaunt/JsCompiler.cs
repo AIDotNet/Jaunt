@@ -29,8 +29,8 @@ public sealed class JsCompileOptions
     public TimeSpan? Timeout { get; init; }
     /// <summary>Keep the source text for <c>Function.prototype.toString</c>. Default true.</summary>
     public bool RetainSource { get; init; } = true;
-    /// <summary>Enable the stage-3 decorators syntax. Default false, matching V8's default parser.</summary>
-    public bool EnableDecorators { get; init; }
+    /// <summary>Enable the stage-3 decorators syntax. Default true; set false for V8's default parser behavior.</summary>
+    public bool EnableDecorators { get; init; } = true;
     /// <summary>
     /// Accept erasable TypeScript syntax in <c>CompileScript</c>, <c>CompileModule</c> and <c>JsEngine.Evaluate</c>.
     /// Default false. This does not type-check the source or enable TypeScript in dynamically compiled JavaScript.
@@ -398,10 +398,12 @@ public static class JsCompiler
         (bool AllowNewTarget, bool AllowSuper, bool InFieldInit, bool AllowSuperCall)? eval = null, Jaunt.Runtime.Vm? vm = null)
     {
         ArgumentNullException.ThrowIfNull(source);
+        string name = options.SourceName;
+        if (source.Length > options.MaxSourceLength)
+            throw new JsCompileException("SourceTooLarge", $"Source length {source.Length} exceeds the limit of {options.MaxSourceLength}.", name, 0, 0);
         bool typeScript = options.EnableTypeScript && eval == null;
         if (!typeScript && !isModule && eval == null)
             source = RootInputExtensions.Rewrite(source);
-        string name = options.SourceName;
         if (source.Length > options.MaxSourceLength)
             throw new JsCompileException("SourceTooLarge", $"Source length {source.Length} exceeds the limit of {options.MaxSourceLength}.", name, 0, 0);
 
