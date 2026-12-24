@@ -3,6 +3,53 @@
 Jaunt follows [Semantic Versioning](https://semver.org/) from 1.0.0. See "Versioning" in the [README](README.md) for what
 counts as public API.
 
+## 1.0.8 (2026-12-24)
+
+### Added
+
+- **Expanded `Jaunt.Jit` Tier 2 & Fast-Call coverage**:
+  - **SSA-like Def-Use Register Web Splitting** (`BytecodeAnalyzer`): splits reused virtual registers across sequential
+    scopes, loop variables, and temporaries into disjoint webs with exact CFG + exceptional-edge backward liveness.
+  - **Tier 2 compilation for `try/catch/finally` and `for..of` functions**: functions with exception handler tables now
+    compile in Tier 2 using zero-CLR-exception local unwind while keeping inner numeric webs unboxed in GP/XMM registers.
+  - **Expanded unboxed Fast-Calls (`JsJitFastD0..D4`, `JsJitFastB1..B2`)**: added 4-arg numeric fast-calls, 2-arg boolean
+    predicates, unused-parameter masks, and guarded `Math.*` intrinsic calls inside frameless fast-call methods.
+  - **46 guarded builtin intrinsics across Tier 1 & Tier 2**: added guarded native fast paths (with full monkey-patching
+    checks) for `Math.sign`/`cbrt`/`tan`/`log10`/`log2`/`hypot` and 4-arg `Math.min`/`max`, `String.fromCharCode`,
+    `String.prototype.charAt`/`codePointAt`, `Number.isFinite`/`isInteger`/`isNaN`/`isSafeInteger`, `Array.prototype.pop`,
+    `Map.prototype.get`/`has`/`set`/`delete`, `Set.prototype.has`/`add`/`delete`, and `DataView.prototype.getInt32`/
+    `getUint32`/`getFloat64`/`setInt32`/`setUint32`/`setFloat64` (big- and little-endian).
+  - **Hoisted single-frame JIT Array higher-order loops**: extended `Array.from`, `forEach`, `map`, `filter`, `some`,
+    `every`, `find`/`findIndex`/`findLast`/`findLastIndex`, `reduce`/`reduceRight`, and `Array.prototype.sort` to reuse
+    a single hoisted `Frame` across general object/string/closure `JsJitEntry` callbacks in addition to unboxed fast-calls.
+
+### Performance
+
+- **Zero-deoptimization Tier 2 type & taint analysis (`BytecodeAnalyzer` / `OptimizingJitCompiler`)**:
+  - Single-definition web constant propagation anywhere in the CFG (including inside loops), unlocking `UShr` (`>>> k`)
+    `Int32` promotion, immediate shift masks, and RyuJIT magic-multiply integer `%`.
+  - Wrapping 32-bit `Int32` arithmetic (`WebOnlyBitwiseTruncated`) for acyclic expression trees feeding bitwise
+    truncation (`(a + b) | 0`), plus overflow-aware `Op.Mul` typing for large multipliers and loop-carried 32-bit PRNG/hash
+    states (`x * 1103515245`, `h * 31 | 0`).
+  - `BigInt` call/operator taint propagation, backward string-concatenation flow tracking, unary `+` (`Op.Plus`)
+    inline boolean/number coercion, dictionary-key relational guards, and `Op.DestructArray` numeric target unboxing,
+    eliminating spurious deoptimizations across **all 67 QuickBench + CrossBench workloads (`Deopt = 0`)**.
+- **Tier 1, Tier 2, and VM dispatch hot paths**:
+  - Inline overlapping-window `JitCallClosure` / `JitCallClosureNoThrow` / `JitNew` / `JitSuperCall` /
+    `JitCallCachedGetter` now accelerate Tier 1 functions as well as Tier 2 with inline upgrade at `Tier2Threshold`.
+  - Added `IcKind.KeyedOwnData`, `IcKind.OwnGetter`, inline String `GetElem` (`str[i]`), dense array exact-length append
+    (`a[a.length] = v`), `DefineFieldK` `AddTransition`, and direct `DelProp`/`DelElem`/`AddConst`/`ToStringOp`/`Eq`/`Ne`/
+    `In`/`InstanceOf` emission in Tier 1 and Tier 2; skipped `HasDynamicScope` (`eval`/`with`) wrappers from JIT.
+  - Cross-engine 59-workload JIT geomean speedup improved to **1.52x–1.59x** (**compute 2.78x–2.98x**: `int-loop`
+    **10.84x**, `mandelbrot` **8.06x**, `fib` **5.88x**, `game-of-life` **4.05x**, `nqueens` **4.03x**, `float-loop`
+    **3.23x**, `spectral-norm` **2.95x**, `sieve` **2.42x**, `nbody` **2.39x**, `fannkuch` **2.13x**; `typed-arrays`
+    **2.59x**, `string-hash-codec` **2.00x**, `sudoku` **1.94x**) and QuickBench geomean reached **2.02x** with 0 deopts.
+
+### Fixed
+
+- Recursive unboxed `FastCall` functions now enforce `JsLimits.MaxStackDepth` values above `512` accurately by computing
+  the remaining budget from `_spLimit - Sp` with periodic native stack probes instead of clamping at `512`.
+
 ## 1.0.7 (2026-12-23)
 
 ### Breaking changes
