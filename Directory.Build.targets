@@ -1,4 +1,9 @@
 <Project>
+  <!-- Upgrade C# 14 projects to C# 15 when building with .NET 11+ SDK (evaluated after Sdk.props sets NETCoreSdkVersion). -->
+  <PropertyGroup Condition="'$(LangVersion)' == '14.0' And '$(NETCoreSdkVersion)' != '' And $([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">
+    <LangVersion>15.0</LangVersion>
+  </PropertyGroup>
+
   <!--
     Pin NativeAOT/runtime packs to patched servicing releases (GHSA-p3jp-9v83-76w9 / CVE-2026-111497 fixed in
     8.0.33, 10.0.14 and 11.0.0). The SDKs installed on the build machine only know older patch levels.

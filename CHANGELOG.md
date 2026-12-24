@@ -49,6 +49,8 @@ counts as public API.
 
 - Recursive unboxed `FastCall` functions now enforce `JsLimits.MaxStackDepth` values above `512` accurately by computing
   the remaining budget from `_spLimit - Sp` with periodic native stack probes instead of clamping at `512`.
+- Moved the conditional C# 15 `<LangVersion>` upgrade from `Directory.Build.props` to `Directory.Build.targets` (after
+  `Sdk.props` defines `$(NETCoreSdkVersion)`), fixing `MSB4184` when building with the .NET 10 SDK.
 
 ## 1.0.7 (2026-12-23)
 
