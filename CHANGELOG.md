@@ -51,6 +51,8 @@ counts as public API.
   the remaining budget from `_spLimit - Sp` with periodic native stack probes instead of clamping at `512`.
 - Moved the conditional C# 15 `<LangVersion>` upgrade from `Directory.Build.props` to `Directory.Build.targets` (after
   `Sdk.props` defines `$(NETCoreSdkVersion)`), fixing `MSB4184` when building with the .NET 10 SDK.
+- Switched the `osx-arm64` CI verification matrix runner from the legacy `macos-15` pool to `macos-latest` (macOS ARM64)
+  to avoid hosted runner acquisition timeouts during release builds.
 
 ## 1.0.7 (2026-12-23)
 
