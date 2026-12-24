@@ -438,7 +438,11 @@ internal sealed class JsBuiltin : JsFunctionObject
     private static BuiltinIntrinsic ResolveIntrinsic(NativeFn fn)
     {
         if (ReferenceEquals(fn, ArrayBuiltins.PushFn)) return BuiltinIntrinsic.ArrayPush;
+        if (ReferenceEquals(fn, ArrayBuiltins.PopFn)) return BuiltinIntrinsic.ArrayPop;
         if (ReferenceEquals(fn, StringBuiltins.CharCodeAtFn)) return BuiltinIntrinsic.StringCharCodeAt;
+        if (ReferenceEquals(fn, StringBuiltins.FromCharCodeFn)) return BuiltinIntrinsic.StringFromCharCode;
+        if (ReferenceEquals(fn, StringBuiltins.CharAtFn)) return BuiltinIntrinsic.StringCharAt;
+        if (ReferenceEquals(fn, StringBuiltins.CodePointAtFn)) return BuiltinIntrinsic.StringCodePointAt;
         if (ReferenceEquals(fn, MathBuiltins.SqrtFn)) return BuiltinIntrinsic.MathSqrt;
         if (ReferenceEquals(fn, MathBuiltins.AbsFn)) return BuiltinIntrinsic.MathAbs;
         if (ReferenceEquals(fn, MathBuiltins.FloorFn)) return BuiltinIntrinsic.MathFloor;
@@ -456,6 +460,29 @@ internal sealed class JsBuiltin : JsFunctionObject
         if (ReferenceEquals(fn, MathBuiltins.MinFn)) return BuiltinIntrinsic.MathMin;
         if (ReferenceEquals(fn, MathBuiltins.MaxFn)) return BuiltinIntrinsic.MathMax;
         if (ReferenceEquals(fn, MathBuiltins.Atan2Fn)) return BuiltinIntrinsic.MathAtan2;
+        if (ReferenceEquals(fn, MathBuiltins.SignFn)) return BuiltinIntrinsic.MathSign;
+        if (ReferenceEquals(fn, MathBuiltins.CbrtFn)) return BuiltinIntrinsic.MathCbrt;
+        if (ReferenceEquals(fn, MathBuiltins.TanFn)) return BuiltinIntrinsic.MathTan;
+        if (ReferenceEquals(fn, MathBuiltins.Log10Fn)) return BuiltinIntrinsic.MathLog10;
+        if (ReferenceEquals(fn, MathBuiltins.Log2Fn)) return BuiltinIntrinsic.MathLog2;
+        if (ReferenceEquals(fn, MathBuiltins.HypotFn)) return BuiltinIntrinsic.MathHypot;
+        if (ReferenceEquals(fn, NumberBuiltins.IsFiniteFn)) return BuiltinIntrinsic.NumberIsFinite;
+        if (ReferenceEquals(fn, NumberBuiltins.IsIntegerFn)) return BuiltinIntrinsic.NumberIsInteger;
+        if (ReferenceEquals(fn, NumberBuiltins.IsNaNFn)) return BuiltinIntrinsic.NumberIsNaN;
+        if (ReferenceEquals(fn, NumberBuiltins.IsSafeIntegerFn)) return BuiltinIntrinsic.NumberIsSafeInteger;
+        if (ReferenceEquals(fn, MapSetBuiltins.MapGetFn)) return BuiltinIntrinsic.MapGet;
+        if (ReferenceEquals(fn, MapSetBuiltins.MapHasFn)) return BuiltinIntrinsic.MapHas;
+        if (ReferenceEquals(fn, MapSetBuiltins.MapSetFn)) return BuiltinIntrinsic.MapSet;
+        if (ReferenceEquals(fn, MapSetBuiltins.MapDeleteFn)) return BuiltinIntrinsic.MapDelete;
+        if (ReferenceEquals(fn, MapSetBuiltins.SetHasFn)) return BuiltinIntrinsic.SetHas;
+        if (ReferenceEquals(fn, MapSetBuiltins.SetAddFn)) return BuiltinIntrinsic.SetAdd;
+        if (ReferenceEquals(fn, MapSetBuiltins.SetDeleteFn)) return BuiltinIntrinsic.SetDelete;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvGetInt32Fn)) return BuiltinIntrinsic.DataViewGetInt32;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvGetUint32Fn)) return BuiltinIntrinsic.DataViewGetUint32;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvGetFloat64Fn)) return BuiltinIntrinsic.DataViewGetFloat64;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvSetInt32Fn)) return BuiltinIntrinsic.DataViewSetInt32;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvSetUint32Fn)) return BuiltinIntrinsic.DataViewSetUint32;
+        if (ReferenceEquals(fn, TypedArrayBuiltins.DvSetFloat64Fn)) return BuiltinIntrinsic.DataViewSetFloat64;
         return BuiltinIntrinsic.None;
     }
 

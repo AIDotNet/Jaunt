@@ -16,6 +16,10 @@ internal static class NumberFormatting
         return a;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static string IntToString(int v) =>
+        (uint)v < (uint)SmallInts.Length ? SmallInts[v] : v.ToString(CultureInfo.InvariantCulture);
+
     public static string ToString(double d)
     {
         if (d >= 0 && d < 256 && d == (int)d)

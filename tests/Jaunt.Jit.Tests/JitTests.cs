@@ -770,4 +770,556 @@ public class JitTests
             dir = dir.Parent;
         return dir?.FullName ?? throw new DirectoryNotFoundException("Could not locate Jaunt.slnx");
     }
+
+    // ------------------------------------------------------------------ 12. Def-Use Web Splitting, Handler Tier-2, Intrinsics & Callback Hoisting
+
+    [Theory]
+    [InlineData(JsJitMode.BaselineOnly)]
+    [InlineData(JsJitMode.Tiered)]
+    [InlineData(JsJitMode.Optimizing)]
+    [InlineData(JsJitMode.Eager)]
+    public void WebSplittingIsolatesReusedRegistersAcrossScopesAndDeoptsCleanly(JsJitMode mode)
+    {
+        const string code = """
+            function reusedRegs(n) {
+              // Phase 1: heavy non-numeric temporaries & block-scoped bindings
+              let header = '';
+              {
+                const tmpArr = Array.from({ length: 8 }, (_, k) => ({ tag: 't' + k, fn: () => k }));
+                const flag = true;
+                header = flag ? tmpArr[3].tag : 'none';
+              }
+              // Phase 2: hot numeric loop reusing the freed virtual registers as Int32 & Double!
+              let sum = 0;
+              for (let i = 1; i <= n; i++) {
+                let d = i * 3 - 1;
+                sum += (d % 97) + (i - 1);
+              }
+              return header + ':' + sum;
+            }
+
+            function deoptPreservesLiveBoxedInEarlierWeb(flipAt) {
+              let label;
+              {
+                const a = { msg: 'intact' };
+                label = a.msg;
+              }
+              let acc = 0;
+              for (let i = 0; i < 60; i++) {
+                const v = i === flipAt ? '_mid_' : i;
+                acc = acc + v;
+              }
+              return label + ':' + acc;
+            }
+
+            const out = [];
+            for (let k = 0; k < 10; k++) out.push(reusedRegs(200));
+            out.push(deoptPreservesLiveBoxedInEarlierWeb(42));
+            out.join('|');
+            """;
+
+        string expected;
+        using (var interp = new JsEngine()) expected = interp.Evaluate(code).ToString();
+
+        using var jitEngine = CreateEngine(mode, out var jit, callThreshold: mode == JsJitMode.Tiered ? 2 : 0);
+        string actual = jitEngine.Evaluate(code).ToString();
+        Assert.Equal(expected, actual);
+        if (mode is JsJitMode.Optimizing or JsJitMode.Eager)
+            Assert.True(jit.GetStatistics().Tier2Compilations >= 1);
+    }
+
+    [Fact]
+    public void Tier2CompilesFunctionsWithForOfAndTryCatchFinallyAndUnwindsCleanly()
+    {
+        const string code = """
+            function sumForOfAndInnerMath(items) {
+              let total = 0;
+              for (const row of items) {
+                let s = 0;
+                for (let i = 0; i < row.length; i++) s += row[i] * (i + 1);
+                total += s;
+              }
+              return total;
+            }
+
+            function tryCatchPreservesLiveMutationAndClosesCustomIterator(stopAt) {
+              let closed = 0;
+              const iterable = {
+                [Symbol.iterator]() {
+                  let idx = 0;
+                  return {
+                    next() {
+                      idx++;
+                      return idx <= 10 ? { value: idx, done: false } : { value: undefined, done: true };
+                    },
+                    return() {
+                      closed++;
+                      return { done: true };
+                    }
+                  };
+                }
+              };
+
+              let acc = 100;
+              let caughtMsg = '';
+              try {
+                for (const v of iterable) {
+                  acc += v;
+                  if (v === stopAt) throw new Error('stop-' + v);
+                  acc += 1000;
+                }
+              } catch (e) {
+                caughtMsg = e.message;
+              } finally {
+                acc += 1;
+              }
+              return `${acc}:${caughtMsg}:closed=${closed}`;
+            }
+
+            function deoptInsideTryThenThrow(arr) {
+              let log = [];
+              try {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                  s = s + arr[i];
+                  if (i === 4) throw new TypeError('after-' + s);
+                }
+              } catch (e) {
+                log.push(e.message);
+              }
+              return log.join(',');
+            }
+
+            const rows = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+            let r1 = 0;
+            for (let i = 0; i < 10; i++) r1 += sumForOfAndInnerMath(rows);
+            const r2 = tryCatchPreservesLiveMutationAndClosesCustomIterator(4);
+            const r3 = deoptInsideTryThenThrow([1, 2, 'X', 4, 5]);
+            `${r1}|${r2}|${r3}`;
+            """;
+
+        string expected;
+        using (var interp = new JsEngine()) expected = interp.Evaluate(code).ToString();
+
+        using var engine = CreateEngine(JsJitMode.Eager, out var jit);
+        string actual = engine.Evaluate(code).ToString();
+        Assert.Equal(expected, actual);
+        // Verify functions with handlers actually compiled to Tier 2!
+        Assert.True(jit.GetStatistics().Tier2Compilations >= 3);
+    }
+
+    [Fact]
+    public void DestructArrayUnboxesNumericTargetsAndDeoptsCleanlyOnNonNumbers()
+    {
+        const string code = """
+            function mixState(state, rounds) {
+              let [a, b, c, d] = state;
+              for (let i = 0; i < rounds; i++) {
+                const t = ((a + b) | 0) ^ (c >>> 1);
+                a = b;
+                b = c;
+                c = d;
+                d = (t + i) | 0;
+              }
+              return `${a},${b},${c},${d}`;
+            }
+
+            function destructMaybeNonNum(pair) {
+              let [x, y, z] = pair;
+              return x + ':' + (y + 1) + ':' + z;
+            }
+
+            const out = [];
+            for (let i = 0; i < 10; i++) out.push(mixState([0x6a09e667, -1150833019, 0x3c6ef372, 12345], 32));
+            for (let i = 0; i < 5; i++) out.push(destructMaybeNonNum([10, 20, 30]));
+            out.push(destructMaybeNonNum([10, 'str', 99]));
+            out.join('|');
+            """;
+        AssertMatchesInterpreter(code, JsJitMode.Eager);
+    }
+
+    [Fact]
+    public void BitwiseTruncatedWrappingInt32HasZeroDeoptsAndPreservesIeeePrecision()
+    {
+        const string wrappingOnly = """
+            function hashRounds(n) {
+              let a = 0x6a09e667 | 0;
+              let b = 0xbb67ae85 | 0;
+              let c = 0x3c6ef372 | 0;
+              for (let i = 0; i < n; i++) {
+                const s0 = (a >>> 2) ^ (a >>> 13) ^ (a >>> 22);
+                const maj = (a & b) ^ (a & c) ^ (b & c);
+                const t2 = (s0 + maj) | 0;
+                const t1 = (c + s0 + maj + (i * 17)) | 0;
+                c = b;
+                b = a;
+                a = (t1 + t2) | 0;
+              }
+              return a;
+            }
+            let r = 0;
+            for (let k = 0; k < 10; k++) r = (r + hashRounds(64)) | 0;
+            r;
+            """;
+
+        string expectedWrap;
+        using (var interp = new JsEngine()) expectedWrap = interp.Evaluate(wrappingOnly).ToString();
+
+        using (var eng = CreateEngine(JsJitMode.Eager, out var jit))
+        {
+            Assert.Equal(expectedWrap, eng.Evaluate(wrappingOnly).ToString());
+            Assert.Equal(0, jit.GetStatistics().Deoptimizations);
+        }
+
+        // Now verify large multiplier (> 2^20) and loop-carried > 2^53 accumulators match IEEE-754 float64 bit-for-bit!
+        const string precisionEdge = """
+            function largeMul(x) {
+              let v = x | 0;
+              return (v * 2654435761) | 0;
+            }
+            function loopCarriedExceeding2Pow53() {
+              let acc = 0;
+              for (let i = 0; i < 6000000; i++) {
+                acc = acc + 2000000000;
+              }
+              return acc | 0;
+            }
+            const out = [];
+            for (let i = 1; i <= 20; i++) out.push(largeMul(i * 1234567));
+            out.push(loopCarriedExceeding2Pow53());
+            out.join(',');
+            """;
+        AssertMatchesInterpreter(precisionEdge, JsJitMode.Eager);
+    }
+
+    [Fact]
+    public void BigIntAndTruthyTestedReadsHaveZeroSpuriousDeopts()
+    {
+        const string code = """
+            function modPow(base, exp, mod) {
+              let result = 1n;
+              base = base % mod;
+              while (exp > 0n) {
+                if ((exp & 1n) === 1n) result = (result * base) % mod;
+                exp = exp >> 1n;
+                base = (base * base) % mod;
+              }
+              return result;
+            }
+            function countFreq(arr) {
+              const counts = {};
+              for (let i = 0; i < arr.length; i++) {
+                const k = arr[i];
+                counts[k] = (counts[k] || 0) + 1;
+              }
+              return counts.a + ':' + counts.b + ':' + counts.c;
+            }
+            const r1 = modPow(2n, 127n, 1000000007n).toString();
+            const r2 = countFreq(['a', 'b', 'a', 'c', 'b', 'a']);
+            `${r1}|${r2}`;
+            """;
+
+        string expected;
+        using (var interp = new JsEngine()) expected = interp.Evaluate(code).ToString();
+
+        using var eng = CreateEngine(JsJitMode.Eager, out var jit);
+        Assert.Equal(expected, eng.Evaluate(code).ToString());
+        Assert.Equal(0, jit.GetStatistics().Deoptimizations);
+    }
+
+    [Fact]
+    public void ExpandedFastCallD3D4B2MathIntrinsicsAndExactMaxStackDepthAbove512()
+    {
+        const string code = """
+            function clamp(x, lo, hi) {
+              return Math.min(Math.max(x, lo), hi);
+            }
+            function dist4(x1, y1, x2, y2) {
+              return Math.hypot(x2 - x1, y2 - y1) + Math.sqrt(Math.abs(x1 * y2));
+            }
+            function inAnnulus(x, y) {
+              const r2 = x * x + y * y;
+              const insideOuter = r2 <= 100;
+              const insideInner = r2 < 9;
+              return insideOuter && !insideInner;
+            }
+            function uninitVarMustBeNaN(n) {
+              var u;
+              if (n > 100) u = 5;
+              return u + 1;
+            }
+            function loopCaller() {
+              let acc = 0;
+              let hits = 0;
+              for (let i = -12; i <= 12; i++) {
+                acc += clamp(i * 1.5, -5, 7) + dist4(i, i - 1, 3, 4);
+                if (inAnnulus(i, 4)) hits++;
+              }
+              return `${acc.toFixed(6)}:${hits}:${Number.isNaN(uninitVarMustBeNaN(3))}:${uninitVarMustBeNaN(200)}`;
+            }
+
+            const baseRes = loopCaller();
+
+            // Monkey-patch Math.hypot with a `this`-inspecting function to verify FastCall fallback!
+            const origHypot = Math.hypot;
+            Math.tag = 500;
+            Math.hypot = function(a, b) { return this.tag + Math.abs(a) + Math.abs(b); };
+            const patchedRes = dist4(1, 2, 4, 6).toFixed(6);
+            Math.hypot = origHypot;
+            delete Math.tag;
+            `${baseRes}|${patchedRes}`;
+            """;
+
+        string expected;
+        using (var interp = new JsEngine()) expected = interp.Evaluate(code).ToString();
+
+        using (var eng = CreateEngine(JsJitMode.Eager, out var jit))
+        {
+            Assert.Equal(expected, eng.Evaluate(code).ToString());
+            Assert.True(jit.GetStatistics().FastCallCompilations >= 3);
+        }
+
+        // Verify MaxStackDepth > 512 (e.g. 700): depth 600 MUST succeed, depth 750 MUST hit StackDepth limit!
+        using (var deepEng = CreateEngine(JsJitMode.Eager, out _, new JsLimits { MaxStackDepth = 700 }))
+        {
+            Assert.Equal(600, deepEng.Evaluate("function rec(n) { return n <= 0 ? 0 : 1 + rec(n - 1); } rec(600);").AsNumber());
+            var ex = Assert.Throws<JsLimitExceededException>(() => deepEng.Evaluate("rec(750);"));
+            Assert.Equal(JsLimitKind.StackDepth, ex.Kind);
+        }
+    }
+
+    [Theory]
+    [InlineData(JsJitMode.BaselineOnly)]
+    [InlineData(JsJitMode.Tiered)]
+    [InlineData(JsJitMode.Eager)]
+    public void HoistedArrayHigherOrderCallbacksHandleObjectsMutationsAndExceptions(JsJitMode mode)
+    {
+        const string code = """
+            const objs = Array.from({ length: 40 }, (_, i) => ({ id: i, score: (i * 17) % 23, active: (i % 3) !== 0 }));
+            const mapped = objs
+              .filter(o => o.active)
+              .map((o, idx) => ({ key: o.id + ':' + idx, val: o.score * 2 }));
+            const reduced = mapped.reduce((acc, item) => ({ sum: acc.sum + item.val, last: item.key }), { sum: 0, last: '' });
+            const reducedR = mapped.reduceRight((acc, item) => acc + item.val, 0);
+            const found = mapped.find(x => x.val >= 30);
+            const foundIdx = mapped.findIndex(x => x.val >= 30);
+            const foundLast = mapped.findLast(x => x.val < 10);
+            const sorted = mapped.slice().sort((a, b) => a.val - b.val || (a.key < b.key ? -1 : 1));
+
+            // Mid-iteration array mutation during map/reduce
+            const mut = [10, 20, 30, 40, 50];
+            const mutMap = mut.map((v, i, a) => {
+              if (i === 1) a.pop();
+              return v + i;
+            });
+
+            // Exception thrown inside callback must unwind frame cleanly!
+            let caught = '';
+            try {
+              objs.map(o => {
+                if (o.id === 25) throw new RangeError('cb-' + o.id);
+                return o.id;
+              });
+            } catch (e) {
+              caught = e.name + ':' + e.message;
+            }
+
+            `${reduced.sum}|${reduced.last}|${reducedR}|${found.key}|${foundIdx}|${foundLast.key}|${sorted[0].key}|${sorted[sorted.length - 1].key}|${mutMap.join(',')}|${caught}`;
+            """;
+        AssertMatchesInterpreter(code, mode);
+    }
+
+    [Theory]
+    [InlineData(JsJitMode.BaselineOnly)]
+    [InlineData(JsJitMode.Eager)]
+    public void KeyedOwnDataOwnGetterStringElemAndNewBuiltinIntrinsicsWithMonkeyPatching(JsJitMode mode)
+    {
+        const string code = """
+            function runAll() {
+              const out = [];
+
+              // 1. KeyedOwnData IC (string & numeric keys on plain object + shape transitions)
+              const env = { a: 10, b: 20, c: 30, 7: 700 };
+              const keys = ['a', 'b', 'c', 'a', 'b', 'c'];
+              let envSum = 0;
+              for (let i = 0; i < 30; i++) {
+                const k = keys[i % keys.length];
+                env[k] = env[k] + 1;
+                envSum += env[k] + env[7];
+              }
+              out.push(envSum);
+
+              // 2. OwnGetter IC
+              const box = { _v: 3 };
+              Object.defineProperty(box, 'val', {
+                get() { return this._v * 5; },
+                configurable: true
+              });
+              let getSum = 0;
+              for (let i = 0; i < 20; i++) {
+                box._v = i;
+                getSum += box.val;
+              }
+              out.push(getSum);
+
+              // 3. String element indexing (in-bounds, out-of-bounds, negative, rope) & charAt / codePointAt / fromCharCode
+              let rope = 'ab';
+              for (let i = 0; i < 10; i++) rope += String.fromCharCode(65 + i);
+              let strAcc = '';
+              for (let i = -1; i <= rope.length; i++) {
+                strAcc += (rope[i] ?? '_') + rope.charAt(i) + ':' + (rope.codePointAt(i) ?? -1) + ',';
+              }
+              out.push(strAcc);
+              out.push('a😀b'.codePointAt(1));
+
+              // 4. Array exact-length append `arr[arr.length] = v` and `arr.pop()`
+              const st = [];
+              for (let i = 0; i < 25; i++) st[st.length] = i * 3;
+              let popSum = 0;
+              while (st.length > 0) popSum += st.pop();
+              out.push(popSum + ':' + (st.pop() === undefined));
+
+              // 5. New Math.* & Number.is* intrinsics
+              let mathAcc = 0;
+              for (let i = 1; i <= 16; i++) {
+                mathAcc += Math.sign(i - 8) + Math.cbrt(i * i * i) + Math.tan(i * 0.05)
+                         + Math.log10(i * 10) + Math.log2(i * 2) + Math.hypot(i, i + 1)
+                         + Math.min(i) + Math.max(i) + Math.min(i, i + 2, i - 1, i + 5) + Math.max(i, i - 3, i + 4, i + 1);
+              }
+              out.push(mathAcc.toFixed(6));
+              const numChecks = [
+                Number.isFinite(42), Number.isFinite(Infinity), Number.isFinite('42'),
+                Number.isNaN(NaN), Number.isNaN('NaN'), Number.isNaN(0),
+                Number.isInteger(5.0), Number.isInteger(5.5), Number.isInteger('5'),
+                Number.isSafeInteger(9007199254740991), Number.isSafeInteger(9007199254740992), Number.isSafeInteger('1')
+              ].join(',');
+              out.push(numChecks);
+
+              // 6. Map & Set intrinsics (including -0/+0, NaN, and mid-loop monkey-patching!)
+              const mp = new Map();
+              const stSet = new Set();
+              for (let i = 0; i < 20; i++) {
+                mp.set(i, i * 10);
+                stSet.add(i);
+              }
+              mp.set(-0, 999);
+              mp.set(NaN, 777);
+              stSet.add(-0);
+              stSet.add(NaN);
+              let msAcc = 0;
+              for (let i = 0; i < 25; i++) {
+                if (mp.has(i)) msAcc += mp.get(i);
+                if (stSet.has(i)) msAcc += 1;
+              }
+              msAcc += mp.get(0) + mp.get(NaN) + (stSet.has(0) ? 10 : 0) + (stSet.has(NaN) ? 20 : 0);
+              for (let i = 0; i < 10; i++) {
+                if (mp.delete(i)) msAcc += 1;
+                if (stSet.delete(i)) msAcc += 1;
+              }
+              out.push(msAcc + ':' + mp.size + ':' + stSet.size);
+
+              const origMapGet = Map.prototype.get;
+              let patchMapSum = 0;
+              for (let i = 10; i < 16; i++) {
+                if (i === 13) Map.prototype.get = () => -50;
+                patchMapSum += mp.get(i);
+              }
+              Map.prototype.get = origMapGet;
+              out.push(patchMapSum);
+
+              // 7. DataView get/set Int32/Uint32/Float64 (BE & LE + out-of-bounds RangeError + monkey-patch)
+              const dv = new DataView(new ArrayBuffer(32));
+              for (let i = 0; i < 4; i++) {
+                dv.setInt32(i * 4, -100000 * (i + 1), i % 2 === 0);
+              }
+              dv.setUint32(16, 0xFEDCBA98, true);
+              dv.setFloat64(24, -12345.6789, false);
+              let dvOut = [];
+              for (let i = 0; i < 4; i++) dvOut.push(dv.getInt32(i * 4, i % 2 === 0));
+              dvOut.push(dv.getUint32(16, true));
+              dvOut.push(dv.getFloat64(24, false).toFixed(4));
+              try { dv.getInt32(30, true); } catch (e) { dvOut.push(e.name); }
+              out.push(dvOut.join(','));
+
+              return out.join('|');
+            }
+            runAll();
+            """;
+        AssertMatchesInterpreter(code, mode);
+    }
+
+    [Theory]
+    [InlineData(JsJitMode.BaselineOnly)]
+    [InlineData(JsJitMode.Eager)]
+    public void ZeroDeoptPrngUnaryPlusUnusedParamFastCallAndDeleteOps(JsJitMode mode)
+    {
+        const string code = """
+            function runSuite() {
+              const out = [];
+
+              // 1. LCG PRNG (`x * 1103515245`) + 32-bit hash (`h * 31 | 0`) -> zero Int32 overflow deopts
+              let x = 17, h = 0;
+              for (let i = 0; i < 64; i++) {
+                x = (x * 1103515245 + 12345) & 0x7fffffff;
+                const s = 'k' + (x % 9);
+                h = (h * 31 + s.length + s.charCodeAt(0)) | 0;
+              }
+              out.push(x + ':' + h);
+
+              // 2. Unary `+` on strings, booleans, numbers, objects, and BigInt TypeError
+              const vals = ['42.5', '-0', true, false, 7, { valueOf() { return 19; } }];
+              let pSum = 0, negZero = false;
+              for (let i = 0; i < vals.length; i++) {
+                const n = +vals[i];
+                if (Object.is(n, -0)) negZero = true;
+                pSum += n;
+              }
+              let bigErr = '';
+              try { const bad = 5n; +bad; } catch (e) { bigErr = e.name; }
+              out.push(pSum + ':' + negZero + ':' + bigErr);
+
+              // 3. Unused parameter FastCall (`Array.from({ length: 5 }, (_, i) => i * 3 + 1)`)
+              const mapped = Array.from({ length: 5 }, (_, i) => i * 3 + 1);
+              out.push(mapped.join(','));
+
+              // 4. Dictionary lookup relational check (`prec[tok] >= min`) with missing keys (`undefined`)
+              const prec = { '+': 1, '*': 2 };
+              const toks = ['+', '*', ';', ')', '+'];
+              let matched = 0;
+              for (let i = 0; i < toks.length; i++) {
+                if (prec[toks[i]] >= 1 && prec[toks[i]] !== undefined) matched++;
+              }
+              out.push(matched);
+
+              // 5. DelProp & DelElem (sloppy + strict TypeError on non-configurable property)
+              const dict = { keep: 1, dropProp: 2 };
+              for (let i = 0; i < 10; i++) dict['k' + i] = i;
+              let delCount = 0;
+              if (delete dict.dropProp) delCount++;
+              for (let i = 0; i < 10; i += 2) {
+                if (delete dict['k' + i]) delCount++;
+              }
+              const strictDel = (function() {
+                'use strict';
+                const frozen = Object.defineProperty({ a: 1 }, 'fixed', { value: 9, configurable: false });
+                const errs = [];
+                try { delete frozen.fixed; } catch (e) { errs.push(e.name); }
+                try { const k = 'fixed'; delete frozen[k]; } catch (e) { errs.push(e.name); }
+                return (delete frozen.a) + ':' + errs.join(',');
+              })();
+              out.push(delCount + ':' + Object.keys(dict).length + ':' + strictDel);
+
+              return out.join('|');
+            }
+            runSuite();
+            """;
+
+        string expected;
+        using (var interp = new JsEngine()) expected = interp.Evaluate(code).ToString();
+
+        using var eng = CreateEngine(mode, out var jit);
+        Assert.Equal(expected, eng.Evaluate(code).ToString());
+        if (mode == JsJitMode.Eager)
+            Assert.Equal(0, jit.GetStatistics().Deoptimizations);
+    }
 }

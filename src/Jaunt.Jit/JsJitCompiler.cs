@@ -125,11 +125,29 @@ public sealed class JsJitCompiler : IJsJitCompiler, IJsJitRuntime
             fb.JitTier = 255;
             return null;
         }
+        var an = entry.Analysis;
+        if (an == null && IsEligibleForJit(t))
+        {
+            lock (entry)
+            {
+                an = entry.Analysis ??= BytecodeAnalyzerCache(t);
+            }
+        }
+        // In Tiered mode, defer Baseline compilation of non-Tier2 loopless functions until genuinely hot
+        // so one-shot outer wrappers / large AST dispatchers don't stall warmup with multi-ms RyuJIT churn.
+        if (!isOsr && _options.Mode == JsJitMode.Tiered && an is { HasCoroutines: false, HasDynamicScope: false, Tier2Eligible: false }
+            && an.LoopHeaders.Count == 0 && t.Code.Length >= 40)
+        {
+            int minHotness = Math.Max(_options.CallThreshold * 16, t.Code.Length);
+            if (fb.Hotness < minHotness)
+                return null;
+        }
         bool allowTier2 = _options.EnableTier2
             && _options.Mode != JsJitMode.BaselineOnly
             && fb.JitDeoptCount < _options.MaxDeoptimizations;
-        // OSR / Optimizing / Eager: go straight to Tier 2 when eligible so hot loops get unboxed registers immediately!
-        bool wantTier2 = allowTier2 && (isOsr || _options.Mode is JsJitMode.Optimizing or JsJitMode.Eager);
+        // OSR / Optimizing / Eager, OR FastCall-eligible pure numeric functions: go straight to Tier 2 on first compile!
+        bool directTier2 = an is { Tier2Eligible: true, FastCallEligible: true };
+        bool wantTier2 = allowTier2 && (isOsr || directTier2 || _options.Mode is JsJitMode.Optimizing or JsJitMode.Eager);
 
         var compiled = EnsureCompiled(t, entry, wantTier2, isOsr);
         if (compiled == null)
@@ -233,7 +251,7 @@ public sealed class JsJitCompiler : IJsJitCompiler, IJsJitRuntime
             }
 
             entry.Analysis ??= BytecodeAnalyzerCache(t);
-            if (entry.Analysis.HasCoroutines)
+            if (entry.Analysis.HasCoroutines || entry.Analysis.HasDynamicScope)
             {
                 entry.Skipped = true;
                 Interlocked.Increment(ref _skippedFunctions);

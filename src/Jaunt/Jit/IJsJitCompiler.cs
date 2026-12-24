@@ -62,8 +62,12 @@ namespace Jaunt.Runtime
     internal delegate double JsJitFastD2(Vm vm, JsClosure callee, double a0, double a1, int depthRemaining);
     /// <summary>Unboxed numeric fast-call entry for 3-argument pure numeric functions.</summary>
     internal delegate double JsJitFastD3(Vm vm, JsClosure callee, double a0, double a1, double a2, int depthRemaining);
+    /// <summary>Unboxed numeric fast-call entry for 4-argument pure numeric functions.</summary>
+    internal delegate double JsJitFastD4(Vm vm, JsClosure callee, double a0, double a1, double a2, double a3, int depthRemaining);
     /// <summary>Unboxed numeric-to-boolean predicate fast-call entry (e.g. Array.prototype.filter/some/every).</summary>
     internal delegate bool JsJitFastB1(Vm vm, JsClosure callee, double a0, int depthRemaining);
+    /// <summary>Unboxed 2-argument numeric-to-boolean predicate fast-call entry.</summary>
+    internal delegate bool JsJitFastB2(Vm vm, JsClosure callee, double a0, double a1, int depthRemaining);
 
     /// <summary>Built-in function intrinsic identity for sound, realm-independent JIT inlining.</summary>
     internal enum BuiltinIntrinsic : byte
@@ -88,6 +92,33 @@ namespace Jaunt.Runtime
         MathMax = 17,
         MathAtan2 = 18,
         StringCharCodeAt = 19,
+        MathSign = 20,
+        MathCbrt = 21,
+        MathTan = 22,
+        MathLog10 = 23,
+        MathLog2 = 24,
+        MathHypot = 25,
+        StringFromCharCode = 26,
+        StringCharAt = 27,
+        StringCodePointAt = 28,
+        NumberIsFinite = 29,
+        NumberIsInteger = 30,
+        NumberIsNaN = 31,
+        NumberIsSafeInteger = 32,
+        MapGet = 33,
+        MapHas = 34,
+        MapSet = 35,
+        MapDelete = 36,
+        SetHas = 37,
+        SetAdd = 38,
+        SetDelete = 39,
+        DataViewGetInt32 = 40,
+        DataViewGetUint32 = 41,
+        DataViewGetFloat64 = 42,
+        DataViewSetInt32 = 43,
+        DataViewSetUint32 = 44,
+        DataViewSetFloat64 = 45,
+        ArrayPop = 46,
     }
 
     /// <summary>Internal runtime contract implemented by <c>Jaunt.Jit</c>.</summary>

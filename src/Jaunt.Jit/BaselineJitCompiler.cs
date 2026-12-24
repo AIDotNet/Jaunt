@@ -436,15 +436,15 @@ internal static class BaselineJitCompiler
                     break;
 
                 case Op.GetElem:
-                    EmitGetElem(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], locR0, locIcs!, locJsObj, locJsArr, locArrItems, locDbl, locInt, locJsVal);
+                    EmitGetElem(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt, locJsVal);
                     break;
 
                 case Op.SetElem:
-                    EmitSetElem(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], isStrict, locR0, locIcs!, locJsObj, locJsArr, locArrItems, locDbl, locInt);
+                    EmitSetElem(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], isStrict, locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt);
                     break;
 
                 case Op.SetElemK:
-                    EmitSetElemK(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5], isStrict, locR0, locIcs!, locK!, locJsObj, locJsArr, locArrItems, locDbl, locInt);
+                    EmitSetElemK(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5], isStrict, locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt);
                     break;
 
                 case Op.DefinePropK:
@@ -624,6 +624,143 @@ internal static class BaselineJitCompiler
                 case Op.AddI:
                 case Op.SubI:
                     EmitImmArith(il, pc, op, code[pc + 1], code[pc + 2], code[pc + 3], locR0);
+                    break;
+
+                case Op.AddConst:
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.EmitConstAddr(locK!, code[pc + 3]);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitAddConst);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
+                case Op.ToStringOp:
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitToString);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
+                case Op.BitNot:
+                {
+                    var lblSlowBitNot = il.DefineLabel();
+                    var lblDoneBitNot = il.DefineLabel();
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, 15L);
+                    il.Emit(OpCodes.Ble_Un, lblSlowBitNot);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Call, IlMeta.Operations_NumberBitsToInt32);
+                    il.Emit(OpCodes.Not);
+                    il.Emit(OpCodes.Conv_R8);
+                    il.EmitStoreNumberToAddr();
+                    il.Emit(OpCodes.Br, lblDoneBitNot);
+                    il.MarkLabel(lblSlowBitNot);
+                    il.EmitSetPc(pc + 1);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.EmitInt(pc);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitRareOp);
+                    il.Emit(OpCodes.Pop);
+                    il.MarkLabel(lblDoneBitNot);
+                    break;
+                }
+
+                case Op.Eq:
+                case Op.Ne:
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.EmitRegAddr(locR0, code[pc + 3]);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitLooseEquals);
+                    if (op == Op.Ne) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
+                    il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
+                case Op.In:
+                    il.EmitSetPc(pc + 1);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, code[pc + 2]);
+                        il.EmitRegAddr(locR0, code[pc + 3]);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitInNoThrow);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        var lblInOk = il.DefineLabel();
+                        il.Emit(OpCodes.Ldloca, locJsVal);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+                        il.Emit(OpCodes.Bne_Un, lblInOk);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                        il.MarkLabel(lblInOk);
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldloc, locJsVal);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    else
+                    {
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, code[pc + 2]);
+                        il.EmitRegAddr(locR0, code[pc + 3]);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitIn);
+                        il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    break;
+
+                case Op.InstanceOf:
+                    il.EmitSetPc(pc + 1);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, code[pc + 2]);
+                        il.EmitRegAddr(locR0, code[pc + 3]);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitInstanceOfNoThrow);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        var lblInstOk = il.DefineLabel();
+                        il.Emit(OpCodes.Ldloca, locJsVal);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+                        il.Emit(OpCodes.Bne_Un, lblInstOk);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                        il.MarkLabel(lblInstOk);
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldloc, locJsVal);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    else
+                    {
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, code[pc + 2]);
+                        il.EmitRegAddr(locR0, code[pc + 3]);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitInstanceOf);
+                        il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    break;
+
+                case Op.ArgCount:
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Frame_Argc);
+                    il.Emit(OpCodes.Conv_R8);
+                    il.EmitStoreNumberToAddr();
                     break;
 
                 case Op.StrictEq:
@@ -863,7 +1000,7 @@ internal static class BaselineJitCompiler
                     break;
 
                 case Op.CallMethod:
-                    EmitCallMethod(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5], code[pc + 6], options.EnableIntrinsics, hasHandlers, lblLocalUnwind, locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locClosure, locBuiltin, locInt, locJsVal, locJsVal2);
+                    EmitCallMethod(il, pc, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5], code[pc + 6], t.Constants[code[pc + 3]].AsStringUnchecked, options.EnableIntrinsics, hasHandlers, lblLocalUnwind, locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locClosure, locBuiltin, locDbl, locInt, locJsVal, locJsVal2);
                     break;
 
                 case Op.New:
@@ -978,6 +1115,28 @@ internal static class BaselineJitCompiler
                     il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsPrivateName);
                     il.EmitRegAddr(locR0, code[pc + 3]);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitPrivateDefine);
+                    break;
+
+                case Op.DelProp:
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.Emit(OpCodes.Ldstr, t.Constants[code[pc + 3]].AsStringUnchecked);
+                    il.Emit(isStrict ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitDelProp);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
+                case Op.DelElem:
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.EmitRegAddr(locR0, code[pc + 3]);
+                    il.Emit(isStrict ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitDelElem);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
                     break;
 
                 // -------------------------------------------------- iterators & destructuring
@@ -1428,12 +1587,14 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Initobj, typeof(JsValue));
         il.Emit(OpCodes.Br, lblDone);
 
-        // ProtoGetter fast path (Map.size, TypedArray.length, class getters)
+        // ProtoGetter / OwnGetter fast paths (Map.size, TypedArray.length, class & own getters)
+        var lblCheckOwnGetter = il.DefineLabel();
+        var lblInvokeGetter = il.DefineLabel();
         il.MarkLabel(lblCheckGetter);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
         il.EmitInt(IcKind.ProtoGetter);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckOwnGetter);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
         il.Emit(OpCodes.Ldarg_0);
@@ -1451,14 +1612,58 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Stloc, locObj);
         il.Emit(OpCodes.Brfalse, lblSlow);
+        il.Emit(OpCodes.Br, lblInvokeGetter);
+
+        il.MarkLabel(lblCheckOwnGetter);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.OwnGetter);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Isinst, typeof(Accessor));
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblSlow);
+
+        il.MarkLabel(lblInvokeGetter);
         il.EmitSetPc(pc + 1);
-        il.EmitRegAddr(locR0, dstReg);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldloc, locObj);
-        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsAccessor);
-        il.EmitRegAddr(locR0, objReg);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallCachedGetter);
-        il.Emit(OpCodes.Stobj, typeof(JsValue));
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.Emit(OpCodes.Call, IlMeta.Unsafe_AsAccessor);
+            il.EmitRegAddr(locR0, objReg);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitCallCachedGetterNoThrow);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            var lblGetterOk = il.DefineLabel();
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblGetterOk);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+            il.MarkLabel(lblGetterOk);
+            il.EmitRegAddr(locR0, dstReg);
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, dstReg);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.Emit(OpCodes.Call, IlMeta.Unsafe_AsAccessor);
+            il.EmitRegAddr(locR0, objReg);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitCallCachedGetter);
+            il.Emit(OpCodes.Stobj, typeof(JsValue));
+        }
         il.Emit(OpCodes.Br, lblDone);
 
         // Shape miss -> check ArrayLength
@@ -1673,26 +1878,28 @@ internal static class BaselineJitCompiler
     }
 
     private static void EmitGetElem(ILGenerator il, int pc, int dstReg, int objReg, int keyReg, int icIdx,
-        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locDbl, LocalBuilder locInt, LocalBuilder locJsVal)
+        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt, LocalBuilder locJsVal)
     {
+        var lblNotObj = il.DefineLabel();
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblCheckTa = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblDone = il.DefineLabel();
 
-        // ov.IsObject && kv.IsNumber
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
-        il.EmitRegAddr(locR0, keyReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-        il.Emit(OpCodes.Ldc_I8, 15L);
-        il.Emit(OpCodes.Ble_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblNotObj);
 
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
         il.Emit(OpCodes.Stloc, locJsObj);
+
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
 
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
@@ -1747,7 +1954,7 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsTypedArray);
         il.EmitRegAddr(locR0, keyReg);
@@ -1755,6 +1962,94 @@ internal static class BaselineJitCompiler
         il.EmitRegAddr(locR0, dstReg);
         il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedGetFast);
         il.Emit(OpCodes.Brtrue, lblDone);
+
+        // KeyedOwnData IC fast path (computed string or number key on ordinary shaped object: bin[e.o], env.vars[n], groups[g])
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        il.Emit(OpCodes.Ldloc, locObj);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Br, lblKeyedHit);
+
+        il.MarkLabel(lblKeyedNum);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblSlow);
+        il.EmitRegAddr(locR0, keyReg);
+        il.EmitLoadNumberFromAddr();
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+        il.Emit(OpCodes.Conv_R8);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelem, typeof(JsValue));
+        il.Emit(OpCodes.Stloc, locJsVal);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+        il.Emit(OpCodes.Beq, lblSlow);
+        il.EmitRegAddr(locR0, dstReg);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        il.Emit(OpCodes.Br, lblDone);
+
+        // String character index fast path (str[idx])
+        il.MarkLabel(lblNotObj);
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblSlow);
+        il.EmitRegAddr(locR0, keyReg);
+        il.EmitLoadNumberFromAddr();
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locDbl);
+        il.Emit(OpCodes.Conv_I4);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locInt);
+        il.Emit(OpCodes.Conv_R8);
+        il.Emit(OpCodes.Ldloc, locDbl);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldarg_0);
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryStringGetElem);
+        il.Emit(OpCodes.Stloc, locJsVal);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+        il.Emit(OpCodes.Beq, lblSlow);
+        il.EmitRegAddr(locR0, dstReg);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        il.Emit(OpCodes.Br, lblDone);
 
         il.MarkLabel(lblSlow);
         il.EmitSetPc(pc + 1);
@@ -1770,9 +2065,11 @@ internal static class BaselineJitCompiler
     }
 
     private static void EmitSetElem(ILGenerator il, int pc, int objReg, int keyReg, int valReg, int icIdx, bool strict,
-        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locDbl, LocalBuilder locInt)
+        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt)
     {
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblCheckTa = il.DefineLabel();
+        var lblCheckAppend = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblDone = il.DefineLabel();
 
@@ -1780,15 +2077,16 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
         il.Emit(OpCodes.Bne_Un, lblSlow);
-        il.EmitRegAddr(locR0, keyReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-        il.Emit(OpCodes.Ldc_I8, 15L);
-        il.Emit(OpCodes.Ble_Un, lblSlow);
 
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
         il.Emit(OpCodes.Stloc, locJsObj);
+
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
 
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
@@ -1815,7 +2113,7 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Ldloc, locInt);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-        il.Emit(OpCodes.Bge_Un, lblSlow);
+        il.Emit(OpCodes.Bge_Un, lblCheckAppend);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
         il.Emit(OpCodes.Stloc, locArrItems);
@@ -1837,11 +2135,20 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
         il.Emit(OpCodes.Br, lblDone);
 
+        il.MarkLabel(lblCheckAppend);
+        il.EmitSetPc(pc + 1);
+        il.Emit(OpCodes.Ldloc, locJsArr);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.EmitRegAddr(locR0, valReg);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayAppend);
+        il.Emit(OpCodes.Brtrue, lblDone);
+        il.Emit(OpCodes.Br, lblSlow);
+
         il.MarkLabel(lblCheckTa);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsTypedArray);
         il.EmitRegAddr(locR0, keyReg);
@@ -1849,6 +2156,54 @@ internal static class BaselineJitCompiler
         il.EmitRegAddr(locR0, valReg);
         il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedSetFast);
         il.Emit(OpCodes.Brtrue, lblDone);
+
+        // KeyedOwnData IC fast write (env.vars[s.n] = v, obj[key] = v)
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        il.Emit(OpCodes.Ldloc, locObj);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Br, lblKeyedHit);
+
+        il.MarkLabel(lblKeyedNum);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblSlow);
+        il.EmitRegAddr(locR0, keyReg);
+        il.EmitLoadNumberFromAddr();
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+        il.Emit(OpCodes.Conv_R8);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        il.EmitRegAddr(locR0, valReg);
+        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        il.Emit(OpCodes.Br, lblDone);
 
         il.MarkLabel(lblSlow);
         il.EmitSetPc(pc + 1);
@@ -1864,9 +2219,11 @@ internal static class BaselineJitCompiler
     }
 
     private static void EmitSetElemK(ILGenerator il, int pc, int resReg, int objReg, int keyReg, int constIdx, int icIdx, bool strict,
-        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locK, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locDbl, LocalBuilder locInt)
+        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt)
     {
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblCheckTa = il.DefineLabel();
+        var lblCheckAppend = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblDone = il.DefineLabel();
 
@@ -1874,15 +2231,16 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
         il.Emit(OpCodes.Bne_Un, lblSlow);
-        il.EmitRegAddr(locR0, keyReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-        il.Emit(OpCodes.Ldc_I8, 15L);
-        il.Emit(OpCodes.Ble_Un, lblSlow);
 
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
         il.Emit(OpCodes.Stloc, locJsObj);
+
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
 
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
@@ -1909,7 +2267,7 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Ldloc, locInt);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-        il.Emit(OpCodes.Bge_Un, lblSlow);
+        il.Emit(OpCodes.Bge_Un, lblCheckAppend);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
         il.Emit(OpCodes.Stloc, locArrItems);
@@ -1931,11 +2289,20 @@ internal static class BaselineJitCompiler
         il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
         il.Emit(OpCodes.Br, lblDone);
 
+        il.MarkLabel(lblCheckAppend);
+        il.EmitSetPc(pc + 1);
+        il.Emit(OpCodes.Ldloc, locJsArr);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.EmitConstAddr(locK, constIdx);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayAppend);
+        il.Emit(OpCodes.Brtrue, lblDone);
+        il.Emit(OpCodes.Br, lblSlow);
+
         il.MarkLabel(lblCheckTa);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsTypedArray);
         il.EmitRegAddr(locR0, keyReg);
@@ -1943,6 +2310,54 @@ internal static class BaselineJitCompiler
         il.EmitConstAddr(locK, constIdx);
         il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedSetFast);
         il.Emit(OpCodes.Brtrue, lblDone);
+
+        // KeyedOwnData IC fast write
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        il.Emit(OpCodes.Ldloc, locObj);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Br, lblKeyedHit);
+
+        il.MarkLabel(lblKeyedNum);
+        il.EmitRegAddr(locR0, keyReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, 15L);
+        il.Emit(OpCodes.Ble_Un, lblSlow);
+        il.EmitRegAddr(locR0, keyReg);
+        il.EmitLoadNumberFromAddr();
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+        il.Emit(OpCodes.Conv_R8);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        il.EmitConstAddr(locK, constIdx);
+        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        il.Emit(OpCodes.Br, lblDone);
 
         il.MarkLabel(lblSlow);
         il.EmitSetPc(pc + 1);
@@ -2382,17 +2797,30 @@ internal static class BaselineJitCompiler
     }
 
     private static void EmitCallMethod(ILGenerator il, int pc, int dstReg, int objReg, int propConst, int icIdx, int argStart, int argc,
-        bool enableIntrinsics, bool hasHandlers, Label lblLocalUnwind, LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
-        LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locInt,
+        string propName, bool enableIntrinsics, bool hasHandlers, Label lblLocalUnwind, LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
+        LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locDbl, LocalBuilder locInt,
         LocalBuilder locJsVal, LocalBuilder locJsVal2)
     {
         var lblNotObj = il.DefineLabel();
         var lblMiss = il.DefineLabel();
         var lblCheckProto = il.DefineLabel();
         var lblHaveFn = il.DefineLabel();
-        var lblCheckPush = il.DefineLabel();
+        var lblCheckBuiltin = il.DefineLabel();
         var lblGeneral = il.DefineLabel();
         var lblDone = il.DefineLabel();
+
+        var mathIntrinsic = enableIntrinsics ? OptimizingJitCompiler.TryResolveMathIntrinsic(propName, argc) : null;
+        bool checkPush = enableIntrinsics && argc == 1 && propName == "push";
+        bool checkPop = enableIntrinsics && argc == 0 && propName == "pop";
+        bool checkCharCodeAt = enableIntrinsics && argc == 1 && propName == "charCodeAt";
+        bool checkFromCharCode = enableIntrinsics && argc == 1 && propName == "fromCharCode";
+        bool checkMapGet = enableIntrinsics && argc == 1 && propName == "get";
+        bool checkHas = enableIntrinsics && argc == 1 && propName == "has";
+        bool checkSet = enableIntrinsics && argc == 2 && propName == "set";
+        bool checkAdd = enableIntrinsics && argc == 1 && propName == "add";
+        bool checkDelete = enableIntrinsics && argc == 1 && propName == "delete";
+        bool hasIntrinsic = mathIntrinsic.HasValue || checkPush || checkPop || checkCharCodeAt || checkFromCharCode
+            || checkMapGet || checkHas || checkSet || checkAdd || checkDelete;
 
         il.EmitIcAddr(locIcs, icIdx);
         il.Emit(OpCodes.Stloc, locIc);
@@ -2508,14 +2936,19 @@ internal static class BaselineJitCompiler
         }
 
         // Now locJsVal holds the callee JsValue
+        var lblCheckClosure = il.DefineLabel();
         il.MarkLabel(lblHaveFn);
         il.EmitSetPc(pc + 1);
+        if (mathIntrinsic.HasValue || checkCharCodeAt || checkFromCharCode || checkHas || checkAdd || checkDelete)
+            il.Emit(OpCodes.Br, lblCheckBuiltin);
+
+        il.MarkLabel(lblCheckClosure);
         il.Emit(OpCodes.Ldloca, locJsVal);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
         il.Emit(OpCodes.Isinst, typeof(JsClosure));
         il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Stloc, locClosure);
-        il.Emit(OpCodes.Brfalse, enableIntrinsics && argc == 1 ? lblCheckPush : lblGeneral);
+        il.Emit(OpCodes.Brfalse, (checkPush || checkPop || checkMapGet || checkSet) ? lblCheckBuiltin : lblGeneral);
 
         var lblHaveRet = hasHandlers ? il.DefineLabel() : default;
         if (hasHandlers)
@@ -2544,87 +2977,303 @@ internal static class BaselineJitCompiler
             il.Emit(OpCodes.Br, lblDone);
         }
 
-        if (enableIntrinsics && argc == 1)
+        if (hasIntrinsic)
         {
-            // Fast inline arr.push(v) on a pristine dense array
-            var lblSlowPush = il.DefineLabel();
-            var lblPushDone = il.DefineLabel();
-            il.MarkLabel(lblCheckPush);
+            var builtinFail = (mathIntrinsic.HasValue || checkCharCodeAt || checkFromCharCode || checkHas || checkAdd || checkDelete)
+                ? lblCheckClosure
+                : lblGeneral;
+            il.MarkLabel(lblCheckBuiltin);
             il.Emit(OpCodes.Ldloca, locJsVal);
             il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
             il.Emit(OpCodes.Isinst, typeof(JsBuiltin));
             il.Emit(OpCodes.Dup);
             il.Emit(OpCodes.Stloc, locBuiltin);
-            il.Emit(OpCodes.Brfalse, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locBuiltin);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-            il.EmitInt((int)BuiltinIntrinsic.ArrayPush);
-            il.Emit(OpCodes.Bne_Un, lblGeneral);
-            il.EmitRegAddr(locR0, objReg);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-            il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
-            il.Emit(OpCodes.Bne_Un, lblGeneral);
-            il.EmitRegAddr(locR0, objReg);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-            il.Emit(OpCodes.Isinst, typeof(JsArray));
-            il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Stloc, locJsArr);
-            il.Emit(OpCodes.Brfalse, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Dense);
-            il.Emit(OpCodes.Brfalse, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_LengthWritable);
-            il.Emit(OpCodes.Brfalse, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
-            il.Emit(OpCodes.Brfalse, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-            il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Stloc, locInt);
-            il.Emit(OpCodes.Ldc_I4, unchecked((int)(uint.MaxValue - 1)));
-            il.Emit(OpCodes.Bge_Un, lblGeneral);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Call, IlMeta.JsObject_GetProto);
-            il.Emit(OpCodes.Call, IlMeta.JsArray_ProtoChainMayHaveIndices);
-            il.Emit(OpCodes.Brtrue, lblGeneral);
+            il.Emit(OpCodes.Brfalse, builtinFail);
 
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
-            il.Emit(OpCodes.Stloc, locArrItems);
-            il.Emit(OpCodes.Ldloc, locInt);
-            il.Emit(OpCodes.Ldloc, locArrItems);
-            il.Emit(OpCodes.Ldlen);
-            il.Emit(OpCodes.Conv_I4);
-            il.Emit(OpCodes.Bge_Un, lblSlowPush);
+            if (mathIntrinsic.HasValue)
+            {
+                var (id, method) = mathIntrinsic.Value;
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)id);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                for (int i = 0; i < argc; i++)
+                {
+                    il.EmitRegAddr(locR0, argStart + i);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, 15L);
+                    il.Emit(OpCodes.Ble_Un, lblGeneral);
+                }
+                il.EmitRegAddr(locR0, dstReg);
+                for (int i = 0; i < argc; i++)
+                {
+                    il.EmitRegAddr(locR0, argStart + i);
+                    il.EmitLoadNumberFromAddr();
+                }
+                if (method != null) il.Emit(OpCodes.Call, method);
+                il.EmitStoreNumberToAddr();
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkCharCodeAt)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.StringCharCodeAt);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, 15L);
+                il.Emit(OpCodes.Ble_Un, lblGeneral);
+                il.EmitRegAddr(locR0, argStart);
+                il.EmitLoadNumberFromAddr();
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locDbl);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locInt);
+                il.Emit(OpCodes.Conv_R8);
+                il.Emit(OpCodes.Ldloc, locDbl);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCharCodeAt);
+                il.EmitStoreNumberToAddr();
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkFromCharCode)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.StringFromCharCode);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, 15L);
+                il.Emit(OpCodes.Ble_Un, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldarg_0);
+                il.EmitRegAddr(locR0, argStart);
+                il.EmitLoadNumberFromAddr();
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringFromCharCode);
+                il.Emit(OpCodes.Stobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkPush)
+            {
+                // Fast inline arr.push(v) on a pristine dense array
+                var lblSlowPush = il.DefineLabel();
+                var lblPushDone = il.DefineLabel();
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.ArrayPush);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+                il.Emit(OpCodes.Isinst, typeof(JsArray));
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locJsArr);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Dense);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_LengthWritable);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locInt);
+                il.Emit(OpCodes.Ldc_I4, unchecked((int)(uint.MaxValue - 1)));
+                il.Emit(OpCodes.Bge_Un, lblGeneral);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Call, IlMeta.JsObject_GetProto);
+                il.Emit(OpCodes.Call, IlMeta.JsArray_ProtoChainMayHaveIndices);
+                il.Emit(OpCodes.Brtrue, lblGeneral);
 
-            il.Emit(OpCodes.Ldloc, locArrItems);
-            il.Emit(OpCodes.Ldloc, locInt);
-            il.Emit(OpCodes.Ldelema, typeof(JsValue));
-            il.EmitRegAddr(locR0, argStart);
-            il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldloc, locInt);
-            il.Emit(OpCodes.Ldc_I4_1);
-            il.Emit(OpCodes.Add);
-            il.Emit(OpCodes.Stfld, IlMeta.JsArray_Length);
-            il.Emit(OpCodes.Br, lblPushDone);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
+                il.Emit(OpCodes.Stloc, locArrItems);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Ldloc, locArrItems);
+                il.Emit(OpCodes.Ldlen);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Bge_Un, lblSlowPush);
 
-            il.MarkLabel(lblSlowPush);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.EmitRegAddr(locR0, argStart);
-            il.Emit(OpCodes.Ldobj, typeof(JsValue));
-            il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
+                il.Emit(OpCodes.Ldloc, locArrItems);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Ldelema, typeof(JsValue));
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stfld, IlMeta.JsArray_Length);
+                il.Emit(OpCodes.Br, lblPushDone);
 
-            il.MarkLabel(lblPushDone);
-            il.EmitRegAddr(locR0, dstReg);
-            il.Emit(OpCodes.Ldloc, locJsArr);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-            il.Emit(OpCodes.Conv_R_Un);
-            il.Emit(OpCodes.Conv_R8);
-            il.EmitStoreNumberToAddr();
-            il.Emit(OpCodes.Br, lblDone);
+                il.MarkLabel(lblSlowPush);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldobj, typeof(JsValue));
+                il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
+
+                il.MarkLabel(lblPushDone);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locJsArr);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
+                il.Emit(OpCodes.Conv_R_Un);
+                il.Emit(OpCodes.Conv_R8);
+                il.EmitStoreNumberToAddr();
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkPop)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.ArrayPop);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayPop);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkMapGet)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.MapGet);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapGet);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkHas)
+            {
+                var lblCheckMapHas = il.DefineLabel();
+                var locBool = il.DeclareLocal(typeof(bool));
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locInt);
+                il.EmitInt((int)BuiltinIntrinsic.SetHas);
+                il.Emit(OpCodes.Bne_Un, lblCheckMapHas);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locBool);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetHas);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locBool);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                il.Emit(OpCodes.Stobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblDone);
+
+                il.MarkLabel(lblCheckMapHas);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.EmitInt((int)BuiltinIntrinsic.MapHas);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locBool);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapHas);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locBool);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                il.Emit(OpCodes.Stobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkSet)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.MapSet);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.Emit(OpCodes.Ldarg_0);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.EmitRegAddr(locR0, argStart + 1);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapSet);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkAdd)
+            {
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.EmitInt((int)BuiltinIntrinsic.SetAdd);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.Emit(OpCodes.Ldarg_0);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetAdd);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.EmitRegAddr(locR0, objReg);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (checkDelete)
+            {
+                var lblCheckMapDel = il.DefineLabel();
+                var locBool = il.DeclareLocal(typeof(bool));
+                il.Emit(OpCodes.Ldloc, locBuiltin);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, locInt);
+                il.EmitInt((int)BuiltinIntrinsic.SetDelete);
+                il.Emit(OpCodes.Bne_Un, lblCheckMapDel);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locBool);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetDelete);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locBool);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                il.Emit(OpCodes.Stobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblDone);
+
+                il.MarkLabel(lblCheckMapDel);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.EmitInt((int)BuiltinIntrinsic.MapDelete);
+                il.Emit(OpCodes.Bne_Un, lblGeneral);
+                il.EmitRegAddr(locR0, objReg);
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locBool);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapDelete);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locBool);
+                il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                il.Emit(OpCodes.Stobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblDone);
+            }
         }
 
         il.MarkLabel(lblGeneral);

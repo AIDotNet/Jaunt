@@ -1926,6 +1926,11 @@ internal sealed partial class Vm
                     case BuiltinIntrinsic.MathExp: result = Math.Exp(x); return true;
                     case BuiltinIntrinsic.MathFround: result = (float)x; return true;
                     case BuiltinIntrinsic.MathClz32: result = JitMathClz32(x); return true;
+                    case BuiltinIntrinsic.MathSign: result = JitMathSign(x); return true;
+                    case BuiltinIntrinsic.MathCbrt: result = Math.Cbrt(x); return true;
+                    case BuiltinIntrinsic.MathTan: result = Math.Tan(x); return true;
+                    case BuiltinIntrinsic.MathLog10: result = Math.Log10(x); return true;
+                    case BuiltinIntrinsic.MathLog2: result = Math.Log2(x); return true;
                     case BuiltinIntrinsic.StringCharCodeAt:
                         if (thisIndex >= 0 && regs[thisIndex].IsString)
                         {
@@ -1938,12 +1943,27 @@ internal sealed partial class Vm
                         }
                         break;
                     case BuiltinIntrinsic.MathMin:
+                        if (argc == 1) { result = x; return true; }
                         if (argc == 2 && regs[argStart + 1].IsNumber) { result = JitMathMin2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
                         if (argc == 3 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber) { result = JitMathMin3(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2])); return true; }
+                        if (argc == 4 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber && regs[argStart + 3].IsNumber)
+                        {
+                            result = JitMathMin4(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2]), JsValue.LoadNumber(regs[argStart + 3]));
+                            return true;
+                        }
                         break;
                     case BuiltinIntrinsic.MathMax:
+                        if (argc == 1) { result = x; return true; }
                         if (argc == 2 && regs[argStart + 1].IsNumber) { result = JitMathMax2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
                         if (argc == 3 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber) { result = JitMathMax3(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2])); return true; }
+                        if (argc == 4 && regs[argStart + 1].IsNumber && regs[argStart + 2].IsNumber && regs[argStart + 3].IsNumber)
+                        {
+                            result = JitMathMax4(x, JsValue.LoadNumber(regs[argStart + 1]), JsValue.LoadNumber(regs[argStart + 2]), JsValue.LoadNumber(regs[argStart + 3]));
+                            return true;
+                        }
+                        break;
+                    case BuiltinIntrinsic.MathHypot:
+                        if (argc == 2 && regs[argStart + 1].IsNumber) { result = JitMathHypot2(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }
                         break;
                     case BuiltinIntrinsic.MathPow:
                         if (argc >= 2 && regs[argStart + 1].IsNumber) { result = MathBuiltins.Pow(x, JsValue.LoadNumber(regs[argStart + 1])); return true; }

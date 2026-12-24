@@ -1245,8 +1245,8 @@ internal sealed partial class Vm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool CanRunCallbackLoop(JsClosure c, in JsValue thisArg)
     {
-        // When JIT is attached, let CallCallback warm up and dispatch to JitFastEntry.
-        if (_jit != null) return false;
+        // When JIT is attached, compiled/eligible functions use TryRunJitArrayIterate; skipped functions (JitTier == 255) still reuse RunArrayIterateLoop.
+        if (_jit != null && c.Feedback.JitTier != 255) return false;
         var t = c.Template;
         if ((t.Flags & FunctionFlags.NeedsArgsArray) != 0 || c.HasRareParts || !ReferenceEquals(Realm, c.Realm)) return false;
         // Sloppy non-arrow functions with a non-nullish primitive thisArg must box a fresh wrapper object per call.

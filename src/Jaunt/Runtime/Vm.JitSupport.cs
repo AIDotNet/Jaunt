@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Jaunt.Compiler;
@@ -125,6 +126,16 @@ internal sealed partial class Vm
                 try { result = new JsValue(f2(this, c, JsValue.LoadNumber(args[0]), JsValue.LoadNumber(args[1]), JitFastCallBudget())); return true; }
                 catch (JitFastCallBailoutException b) { result = b.Value; return true; }
             }
+            if (fast is JsJitFastD3 f3 && args.Length >= 3 && args[0].IsNumber && args[1].IsNumber && args[2].IsNumber)
+            {
+                try { result = new JsValue(f3(this, c, JsValue.LoadNumber(args[0]), JsValue.LoadNumber(args[1]), JsValue.LoadNumber(args[2]), JitFastCallBudget())); return true; }
+                catch (JitFastCallBailoutException b) { result = b.Value; return true; }
+            }
+            if (fast is JsJitFastD4 f4 && args.Length >= 4 && args[0].IsNumber && args[1].IsNumber && args[2].IsNumber && args[3].IsNumber)
+            {
+                try { result = new JsValue(f4(this, c, JsValue.LoadNumber(args[0]), JsValue.LoadNumber(args[1]), JsValue.LoadNumber(args[2]), JsValue.LoadNumber(args[3]), JitFastCallBudget())); return true; }
+                catch (JitFastCallBailoutException b) { result = b.Value; return true; }
+            }
             if (fast is JsJitFastD0 f0)
             {
                 try { result = new JsValue(f0(this, c, JitFastCallBudget())); return true; }
@@ -133,6 +144,11 @@ internal sealed partial class Vm
             if (fast is JsJitFastB1 fb1 && args.Length >= 1 && args[0].IsNumber)
             {
                 result = JsValue.FromBool(fb1(this, c, JsValue.LoadNumber(args[0]), JitFastCallBudget()));
+                return true;
+            }
+            if (fast is JsJitFastB2 fb2 && args.Length >= 2 && args[0].IsNumber && args[1].IsNumber)
+            {
+                result = JsValue.FromBool(fb2(this, c, JsValue.LoadNumber(args[0]), JsValue.LoadNumber(args[1]), JitFastCallBudget()));
                 return true;
             }
         }
@@ -161,6 +177,11 @@ internal sealed partial class Vm
             {
                 try { result = new JsValue(f2(this, c, JsValue.LoadNumber(a0), JsValue.LoadNumber(a1), JitFastCallBudget())); return true; }
                 catch (JitFastCallBailoutException ex) { result = ex.Value; return true; }
+            }
+            if (fast is JsJitFastB2 fb2 && argc >= 2 && a0.IsNumber && a1.IsNumber)
+            {
+                result = JsValue.FromBool(fb2(this, c, JsValue.LoadNumber(a0), JsValue.LoadNumber(a1), JitFastCallBudget()));
+                return true;
             }
             if (fast is JsJitFastD0 f0)
             {
@@ -293,32 +314,22 @@ internal sealed partial class Vm
 
     // ------------------------------------------------------------------ JIT call & fast-call helpers
 
-    /// <summary>Maximum CLR-stack depth for unboxed direct fast-call recursion before probing / faulting.</summary>
-    internal const int MaxFastCallNativeDepth = 512;
-
-    /// <summary>Computes safe remaining depth for a direct fast-call entry, ensuring native stack safety.</summary>
+    /// <summary>Computes exact remaining call-depth budget for a direct fast-call entry (zero runtime probe for leaf calls).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int JitFastCallBudget()
     {
-        EnsureNativeStack();
         int rem = _spLimit - Sp;
         if (rem <= 0) StackOverflowFrame();
-        return rem < MaxFastCallNativeDepth ? rem : MaxFastCallNativeDepth;
+        return rem;
     }
 
-    /// <summary>Called when a direct fast-call exhausts its native depth chunk: checks MaxDepth and probes CLR stack.</summary>
+    /// <summary>Called periodically during self-recursive fast-calls (every 32 frames) to guard CLR native stack safety.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    internal int JitFastCallRenewDepth(int depthConsumed)
-    {
-        int rem = _spLimit - Sp - depthConsumed;
-        if (rem <= 0) StackOverflowFrame();
-        EnsureNativeStack();
-        return rem < MaxFastCallNativeDepth ? rem : MaxFastCallNativeDepth;
-    }
+    internal void JitFastCallProbeStack() => EnsureNativeStack();
 
     /// <summary>
     /// Fast JIT-to-JIT or JIT-to-Interpreter closure invocation from <c>Op.Call</c> / <c>Op.CallMethod</c>.
-    /// Preserves Jaunt's overlapping register window and zero-barrier pooled frames.
+    /// Preserves Jaunt's overlapping register window and zero-barrier pooled frames across both Tier 1 and Tier 2.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal JsValue JitCallClosure(Frame caller, JsClosure callee, int thisReg, int argStart, int argc)
@@ -332,13 +343,12 @@ internal sealed partial class Vm
         int bp = caller.Base;
         int absArgStart = bp + argStart;
         int end = absArgStart + t.RegisterCount;
-        // Ultra-lean hot path: plain closure, same realm, compiled JIT entry, overlapping register window!
+        // Ultra-lean hot path: plain closure, same realm, compiled Tier 1 or Tier 2 JIT entry, overlapping register window!
         if ((flags & (InlineCallMask | FunctionFlags.NeedsArgsArray)) == 0
             && d < _spLimit
             && ReferenceEquals(callerRegs, _chunk)
             && end <= callerRegs.Length
             && ReferenceEquals(Realm, callee.Realm)
-            && fb.JitTier >= 2
             && fb.JitEntry is { } jitEntry)
         {
             if ((d & 15) == 0) EnsureNativeStack();
@@ -377,6 +387,8 @@ internal sealed partial class Vm
                     else f.This = CoerceSloppyThis(callee.Realm, tv);
                 }
             }
+            if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
             var r = jitEntry(this, f);
             if (f.Flags == FrameFlags.None) { _top = f.SavedTop; Sp = d; }
             else PopFrame(f);
@@ -445,6 +457,8 @@ internal sealed partial class Vm
                     else f.This = CoerceSloppyThis(callee.Realm, tv);
                 }
             }
+            if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
             var r = jitEntry(this, f);
             if (f.Flags == FrameFlags.None) { _top = f.SavedTop; Sp = d; }
             else PopFrame(f);
@@ -470,8 +484,10 @@ internal sealed partial class Vm
         int absArgStart = bp + argStart;
         var f = PushCallFrameOutOfLine(callee, callerRegs, thisReg < 0 ? -1 : bp + thisReg, absArgStart, argc);
         var fb = f.Feedback;
-        if (fb.JitTier >= 2 && fb.JitEntry is { } jitEntry)
+        if (fb.JitEntry is { } jitEntry)
         {
+            if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
             var r = jitEntry(this, f);
             PopFrame(f);
             return r;
@@ -496,8 +512,10 @@ internal sealed partial class Vm
         int absArgStart = bp + argStart;
         var f = PushCallFrameOutOfLine(callee, callerRegs, thisReg < 0 ? -1 : bp + thisReg, absArgStart, argc);
         var fb = f.Feedback;
-        if (fb.JitTier >= 2 && fb.JitEntry is { } jitEntry)
+        if (fb.JitEntry is { } jitEntry)
         {
+            if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
             var r = jitEntry(this, f);
             PopFrame(f);
             if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
@@ -620,8 +638,10 @@ internal sealed partial class Vm
                 if (c.FieldInit != null) JitRunFieldInit(c.FieldInit, thisValue);
             }
             var f = PushConstructFrame(c, regs, bp + argStart, argc, thisValue, fv);
-            if (f.Feedback.JitTier >= 2 && f.Feedback.JitEntry is { } jitEntry)
+            if (f.Feedback.JitEntry is { } jitEntry)
             {
+                if (f.Feedback.JitTier == 1 && ++f.Feedback.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(f, f.Feedback) ?? jitEntry;
                 var res = jitEntry(this, f);
                 if (res.Bits == JsValue.EmptyBits)
                 {
@@ -659,9 +679,11 @@ internal sealed partial class Vm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void JitRunFieldInit(JsClosure init, in JsValue thisValue)
     {
-        if (init.Feedback.JitTier >= 2 && init.Feedback.JitEntry is { } entry && (init.Template.Flags & InlineCallMask) == 0)
+        if (init.Feedback.JitEntry is { } entry && (init.Template.Flags & InlineCallMask) == 0)
         {
             var f = PushGetterFrame(init, in thisValue);
+            if (init.Feedback.JitTier == 1 && ++init.Feedback.Hotness >= _jitTier2Threshold)
+                entry = JitUpgradeTier2Slow(f, init.Feedback) ?? entry;
             var r = entry(this, f);
             if (f.Flags == FrameFlags.None) { _top = f.SavedTop; Sp--; }
             else PopFrame(f);
@@ -684,8 +706,10 @@ internal sealed partial class Vm
             var thisValue = ConstructThis(parent, caller.NewTarget);
             if (parent.FieldInit != null) JitRunFieldInit(parent.FieldInit, in thisValue);
             var pf = PushConstructFrame(parent, caller.Regs, caller.Base + argStart, argc, thisValue, caller.NewTarget);
-            if (pf.Feedback.JitTier >= 2 && pf.Feedback.JitEntry is { } jitEntry)
+            if (pf.Feedback.JitEntry is { } jitEntry)
             {
+                if (pf.Feedback.JitTier == 1 && ++pf.Feedback.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(pf, pf.Feedback) ?? jitEntry;
                 var res = jitEntry(this, pf);
                 if (res.Bits == JsValue.EmptyBits)
                 {
@@ -806,11 +830,13 @@ internal sealed partial class Vm
         if (acc.Getter is JsClosure c && (c.Template.Flags & InlineCallMask) == 0)
         {
             var fb = c.Feedback;
-            if (fb.JitTier >= 2 && fb.JitEntry is { } entry)
+            if (fb.JitEntry is { } entry)
             {
                 if (--_ticks <= 0) Checkpoint();
                 if ((Sp & 15) == 0) EnsureNativeStack();
                 var f = PushGetterFrame(c, in receiver);
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    entry = JitUpgradeTier2Slow(f, fb) ?? entry;
                 var r = entry(this, f);
                 if (f.Flags == FrameFlags.None) { _top = f.SavedTop; Sp--; }
                 else PopFrame(f);
@@ -821,47 +847,251 @@ internal sealed partial class Vm
         return CallCachedGetter(acc, receiver);
     }
 
-    // ------------------------------------------------------------------ JIT hoisted unboxed Array callback loops
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitCallCachedGetterNoThrow(Accessor acc, in JsValue receiver)
+    {
+        if (acc.Getter is JsClosure c && (c.Template.Flags & InlineCallMask) == 0)
+        {
+            var fb = c.Feedback;
+            if (fb.JitEntry is { } entry)
+            {
+                if (--_ticks <= 0) Checkpoint();
+                if ((Sp & 15) == 0) EnsureNativeStack();
+                var f = PushGetterFrame(c, in receiver);
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    entry = JitUpgradeTier2Slow(f, fb) ?? entry;
+                var r = entry(this, f);
+                if (f.Flags == FrameFlags.None) { _top = f.SavedTop; Sp--; }
+                else PopFrame(f);
+                return r;
+            }
+        }
+        try { return CallCachedGetter(acc, receiver); }
+        catch (JsThrowException ex) { return Raise(ex.Value); }
+    }
+
+    // ------------------------------------------------------------------ JIT hoisted unboxed & single-frame Array callback loops
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool EnsureCallbackJitCompiled(JsClosure cb, long remaining)
+    {
+        var fb = cb.Feedback;
+        if (fb.JitTier == 255) return false;
+        var jit = _jit;
+        if (jit == null) return false;
+        if (fb.JitEntry == null)
+        {
+            if (fb.Hotness + remaining < _jitCallThreshold) return false;
+            fb.Hotness += (int)Math.Min(remaining, _jitCallThreshold);
+            if (jit.CompileOrGet(fb.Template, fb, isOsr: false, osrPc: 0) == null) return false;
+        }
+        if (fb.JitTier == 1 && fb.Hotness + remaining >= _jitTier2Threshold)
+        {
+            fb.Hotness = _jitTier2Threshold;
+            jit.TryUpgradeTier2(fb.Template, fb);
+        }
+        return fb.JitEntry != null;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanReuseJitCallbackFrame(JsClosure cb, in JsValue thisArg)
+    {
+        var t = cb.Template;
+        if ((t.Flags & (InlineCallMask | FunctionFlags.NeedsArgsArray)) != 0 || cb.HasRareParts || !ReferenceEquals(Realm, cb.Realm))
+            return false;
+        if ((t.Flags & (FunctionFlags.Strict | FunctionFlags.Arrow | FunctionFlags.NoThisBinding)) == 0
+            && !thisArg.IsObject && !thisArg.IsNullOrUndefined)
+            return false;
+        return true;
+    }
+
+    /// <summary>Pushes one reusable callback frame for a compiled JIT closure across many iterations (e.g. sort/map/filter/reduce).</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal Frame? BeginJitCallbackFrame(JsClosure cb, in JsValue thisArg, long expectedCalls)
+    {
+        if (!CanReuseJitCallbackFrame(cb, in thisArg)) return null;
+        if (!EnsureCallbackJitCompiled(cb, expectedCalls)) return null;
+        if (Depth + 1 > MaxDepth) StackOverflowFrame();
+        if ((Sp & 15) == 0) EnsureNativeStack();
+        var t = cb.Template;
+        var f = RentFrame();
+        f.SavedTop = _top;
+        f.SavedChunkIndex = _chunkIndex;
+        var regs = AllocRegs(t.RegisterCount, out f.Base, out f.ChunkIndex);
+        if (!ReferenceEquals(f.Regs, regs)) f.Regs = regs;
+        int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+        for (int j = 0; j < initEnd; j++) regs[f.Base + j] = default;
+        SetupFrame(f, cb, thisArg, JsValue.Undefined, FrameFlags.None);
+        return f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal double InvokeJitSortFrame(Frame f, JsClosure cb, in JsValue x, in JsValue y)
+    {
+        var fb = cb.Feedback;
+        if (fb.JitFastEntry is JsJitFastD2 f2 && x.IsNumber && y.IsNumber)
+        {
+            if (--_ticks <= 0) Checkpoint();
+            try { return f2(this, cb, JsValue.LoadNumber(x), JsValue.LoadNumber(y), JitFastCallBudget()); }
+            catch (JitFastCallBailoutException ex) { return ex.Value.IsNumber ? ex.Value.Num : Operations.ToNumber(Realm, ex.Value); }
+        }
+        if (--_ticks <= 0) Checkpoint();
+        var regs = f.Regs;
+        int b = f.Base;
+        var t = cb.Template;
+        int pc = t.ParamCount;
+        if (pc > 0)
+        {
+            JsValue.Store(ref regs[b], x);
+            if (pc > 1) JsValue.Store(ref regs[b + 1], y);
+        }
+        int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+        for (int j = pc < 2 ? pc : 2; j < initEnd; j++) regs[b + j] = default;
+        f.Pc = 0;
+        var cbEnv = cb.Env;
+        if (!ReferenceEquals(f.Env, cbEnv)) f.Env = cbEnv;
+        f.EnvDepth = 0;
+        var entry = fb.JitEntry!;
+        if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+            entry = JitUpgradeTier2Slow(f, fb) ?? entry;
+        var r = entry(this, f);
+        if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
+        return r.IsNumber ? r.Num : Operations.ToNumber(Realm, r);
+    }
 
     /// <summary>
-    /// Runs a dense numeric <c>Array</c> callback loop (<c>forEach</c>/<c>map</c>/<c>filter</c>/<c>some</c>/<c>every</c>)
-    /// directly against a Tier 2 unboxed <c>JitFastEntry</c> delegate, hoisting the delegate cast, native-stack probe,
-    /// and bailout handler out of the per-element loop. Returns true if the entire remaining range completed or exited early.
+    /// Runs a dense <c>Array</c> callback loop (<c>forEach</c>/<c>map</c>/<c>filter</c>/<c>some</c>/<c>every</c>)
+    /// either via an unboxed <c>JitFastEntry</c> delegate OR via a single hoisted <see cref="Frame"/> against <c>JitEntry</c>
+    /// (zero frame push/pop or <c>RunGuarded</c> try/catch per element).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal bool TryRunJitArrayIterate(
-        JsArray arr, JsClosure cb, ref long i, long len, int kind,
+        JsArray arr, JsClosure cb, in JsValue thisArg, in JsValue self, ref long i, long len, int kind,
         JsValue[]? mapItems, JsValue[]? filterBuf, ref int filterCount, int filterLimit,
         out bool earlyExit, out JsValue earlyResult)
     {
         earlyExit = false;
         earlyResult = default;
         if (!ReferenceEquals(Realm, cb.Realm)) return false;
-        var fast = cb.Feedback.JitFastEntry;
-        if (fast == null) return false;
-        if (fast is JsJitFastD1 f1)
+        if (!EnsureCallbackJitCompiled(cb, len - i)) return false;
+
+        var fb = cb.Feedback;
+        var fast = fb.JitFastEntry;
+        if (fast != null)
         {
-            int budget = JitFastCallBudget();
-            try
+            var items = arr.Items;
+            bool contiguous = !arr.IsQueue && len <= items.Length && arr.Length >= (uint)len;
+            if (fast is JsJitFastD1 f1)
             {
-                if (kind == 1 && mapItems != null)
+                int budget = JitFastCallBudget();
+                try
                 {
-                    for (; i < len; i++)
+                    if (kind == 1 && mapItems != null)
                     {
-                        if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                        if (--_ticks <= 0) Checkpoint();
-                        JsValue.StoreNumber(ref mapItems[i], f1(this, cb, JsValue.LoadNumber(v), budget));
+                        if (contiguous)
+                        {
+                            for (; i < len; i++)
+                            {
+                                ref readonly var v = ref items[(int)i];
+                                if (v.Bits <= 15) goto FallThroughFrame;
+                                if (--_ticks <= 0) Checkpoint();
+                                JsValue.StoreNumber(ref mapItems[i], f1(this, cb, JsValue.LoadNumber(v), budget));
+                            }
+                            return true;
+                        }
+                        for (; i < len; i++)
+                        {
+                            if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) goto FallThroughFrame;
+                            if (--_ticks <= 0) Checkpoint();
+                            JsValue.StoreNumber(ref mapItems[i], f1(this, cb, JsValue.LoadNumber(v), budget));
+                        }
+                        return true;
                     }
-                    return true;
+                    if (kind == 2 && filterBuf != null)
+                    {
+                        for (; i < len; i++)
+                        {
+                            JsValue v;
+                            if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                            else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                            if (--_ticks <= 0) Checkpoint();
+                            double r = f1(this, cb, JsValue.LoadNumber(v), budget);
+                            if (r != 0 && !double.IsNaN(r))
+                            {
+                                JsValue.Store(ref filterBuf[filterCount++], v);
+                                if (filterCount == filterLimit) { i++; return false; }
+                            }
+                        }
+                        return true;
+                    }
+                    if (kind == 0)
+                    {
+                        for (; i < len; i++)
+                        {
+                            JsValue v;
+                            if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                            else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                            if (--_ticks <= 0) Checkpoint();
+                            f1(this, cb, JsValue.LoadNumber(v), budget);
+                        }
+                        return true;
+                    }
+                    if (kind == 3)
+                    {
+                        for (; i < len; i++)
+                        {
+                            JsValue v;
+                            if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                            else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                            if (--_ticks <= 0) Checkpoint();
+                            double r = f1(this, cb, JsValue.LoadNumber(v), budget);
+                            if (r != 0 && !double.IsNaN(r)) { earlyExit = true; earlyResult = JsValue.True; return true; }
+                        }
+                        return true;
+                    }
+                    if (kind == 4)
+                    {
+                        for (; i < len; i++)
+                        {
+                            JsValue v;
+                            if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                            else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                            if (--_ticks <= 0) Checkpoint();
+                            double r = f1(this, cb, JsValue.LoadNumber(v), budget);
+                            if (r == 0 || double.IsNaN(r)) { earlyExit = true; earlyResult = JsValue.False; return true; }
+                        }
+                        return true;
+                    }
                 }
+                catch (JitFastCallBailoutException ex)
+                {
+                    var r = ex.Value;
+                    switch (kind)
+                    {
+                        case 1: if (mapItems != null) JsValue.Store(ref mapItems[i], r); break;
+                        case 2:
+                            if (filterBuf != null && TruthyInline(r) && arr.TryGetElement((uint)i, out var ev))
+                                JsValue.Store(ref filterBuf[filterCount++], ev);
+                            break;
+                        case 3: if (TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.True; return true; } break;
+                        case 4: if (!TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.False; return true; } break;
+                    }
+                    i++;
+                    return false;
+                }
+            }
+            else if (fast is JsJitFastB1 fb1)
+            {
+                int budget = JitFastCallBudget();
                 if (kind == 2 && filterBuf != null)
                 {
                     for (; i < len; i++)
                     {
-                        if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
+                        JsValue v;
+                        if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                        else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
                         if (--_ticks <= 0) Checkpoint();
-                        double r = f1(this, cb, JsValue.LoadNumber(v), budget);
-                        if (r != 0 && !double.IsNaN(r))
+                        if (fb1(this, cb, JsValue.LoadNumber(v), budget))
                         {
                             JsValue.Store(ref filterBuf[filterCount++], v);
                             if (filterCount == filterLimit) { i++; return false; }
@@ -869,24 +1099,15 @@ internal sealed partial class Vm
                     }
                     return true;
                 }
-                if (kind == 0)
-                {
-                    for (; i < len; i++)
-                    {
-                        if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                        if (--_ticks <= 0) Checkpoint();
-                        f1(this, cb, JsValue.LoadNumber(v), budget);
-                    }
-                    return true;
-                }
                 if (kind == 3)
                 {
                     for (; i < len; i++)
                     {
-                        if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
+                        JsValue v;
+                        if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                        else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
                         if (--_ticks <= 0) Checkpoint();
-                        double r = f1(this, cb, JsValue.LoadNumber(v), budget);
-                        if (r != 0 && !double.IsNaN(r)) { earlyExit = true; earlyResult = JsValue.True; return true; }
+                        if (fb1(this, cb, JsValue.LoadNumber(v), budget)) { earlyExit = true; earlyResult = JsValue.True; return true; }
                     }
                     return true;
                 }
@@ -894,109 +1115,396 @@ internal sealed partial class Vm
                 {
                     for (; i < len; i++)
                     {
-                        if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
+                        JsValue v;
+                        if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                        else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
                         if (--_ticks <= 0) Checkpoint();
-                        double r = f1(this, cb, JsValue.LoadNumber(v), budget);
-                        if (r == 0 || double.IsNaN(r)) { earlyExit = true; earlyResult = JsValue.False; return true; }
+                        if (!fb1(this, cb, JsValue.LoadNumber(v), budget)) { earlyExit = true; earlyResult = JsValue.False; return true; }
+                    }
+                    return true;
+                }
+                if (kind == 1 && mapItems != null)
+                {
+                    for (; i < len; i++)
+                    {
+                        JsValue v;
+                        if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                        else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                        if (--_ticks <= 0) Checkpoint();
+                        mapItems[i] = JsValue.FromBool(fb1(this, cb, JsValue.LoadNumber(v), budget));
                     }
                     return true;
                 }
             }
-            catch (JitFastCallBailoutException ex)
+            else if (fast is JsJitFastD2 f2 && kind == 1 && mapItems != null)
             {
-                var r = ex.Value;
-                switch (kind)
+                int budget = JitFastCallBudget();
+                try
                 {
-                    case 1: if (mapItems != null) JsValue.Store(ref mapItems[i], r); break;
-                    case 2:
-                        if (filterBuf != null && TruthyInline(r) && arr.TryGetElement((uint)i, out var ev))
-                            JsValue.Store(ref filterBuf[filterCount++], ev);
-                        break;
-                    case 3: if (TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.True; return true; } break;
-                    case 4: if (!TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.False; return true; } break;
+                    for (; i < len; i++)
+                    {
+                        JsValue v;
+                        if (contiguous) { v = items[(int)i]; if (v.Bits <= 15) goto FallThroughFrame; }
+                        else if (!arr.TryGetElement((uint)i, out v) || !v.IsNumber) goto FallThroughFrame;
+                        if (--_ticks <= 0) Checkpoint();
+                        JsValue.StoreNumber(ref mapItems[i], f2(this, cb, JsValue.LoadNumber(v), i, budget));
+                    }
+                    return true;
                 }
-                i++;
-                return false;
+                catch (JitFastCallBailoutException ex)
+                {
+                    JsValue.Store(ref mapItems[i], ex.Value);
+                    i++;
+                    return false;
+                }
             }
         }
-        else if (fast is JsJitFastB1 fb1)
+
+    FallThroughFrame:
+        // Hoisted Single-Frame JsJitEntry loop: handles object/string/closure callbacks at native JIT speed!
+        if (!CanReuseJitCallbackFrame(cb, in thisArg)) return false;
+        var jitEntry = fb.JitEntry;
+        if (jitEntry == null) return false;
+
+        var f = BeginJitCallbackFrame(cb, in thisArg, len - i);
+        if (f == null) return false;
+        try
         {
-            int budget = JitFastCallBudget();
-            if (kind == 2 && filterBuf != null)
+            var t = cb.Template;
+            int pc = t.ParamCount < 3 ? t.ParamCount : 3;
+            int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+            var cbEnv = cb.Env;
+            var regs = f.Regs;
+            int b = f.Base;
+            if (pc > 2) JsValue.Store(ref regs[b + 2], self);
+
+            for (; i < len; i++)
             {
-                for (; i < len; i++)
+                JsValue v;
+                var curItems = arr.Items;
+                if (arr.Dense && (uint)i < (uint)arr.Length && (uint)i < (uint)curItems.Length)
                 {
-                    if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                    if (--_ticks <= 0) Checkpoint();
-                    if (fb1(this, cb, JsValue.LoadNumber(v), budget))
+                    v = curItems[(int)i];
+                    if (v.Bits == JsValue.EmptyBits) return false;
+                }
+                else if (!arr.TryGetElement((uint)i, out v))
+                {
+                    return false;
+                }
+
+                if (--_ticks <= 0) Checkpoint();
+                if (pc > 0)
+                {
+                    JsValue.Store(ref regs[b], v);
+                    if (pc > 1)
                     {
-                        JsValue.Store(ref filterBuf[filterCount++], v);
-                        if (filterCount == filterLimit) { i++; return false; }
+                        JsValue.StoreNumber(ref regs[b + 1], i);
+                        if (pc > 2 && !ReferenceEquals(regs[b + 2].Ref, self.Ref)) JsValue.Store(ref regs[b + 2], self);
                     }
                 }
-                return true;
-            }
-            if (kind == 3)
-            {
-                for (; i < len; i++)
+                for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+                f.Pc = 0;
+                if (!ReferenceEquals(f.Env, cbEnv)) f.Env = cbEnv;
+                if (f.EnvDepth != 0) f.EnvDepth = 0;
+
+                jitEntry = fb.JitEntry;
+                if (jitEntry == null) return false;
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
+
+                var r = jitEntry(this, f);
+                if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
+
+                switch (kind)
                 {
-                    if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                    if (--_ticks <= 0) Checkpoint();
-                    if (fb1(this, cb, JsValue.LoadNumber(v), budget)) { earlyExit = true; earlyResult = JsValue.True; return true; }
+                    case 1:
+                        if (mapItems != null) JsValue.Store(ref mapItems[i], r);
+                        break;
+                    case 2:
+                        if (filterBuf != null && TruthyInline(r))
+                        {
+                            JsValue.Store(ref filterBuf[filterCount++], v);
+                            if (filterCount == filterLimit) { i++; return false; }
+                        }
+                        break;
+                    case 3:
+                        if (TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.True; return true; }
+                        break;
+                    case 4:
+                        if (!TruthyInline(r)) { earlyExit = true; earlyResult = JsValue.False; return true; }
+                        break;
                 }
-                return true;
             }
-            if (kind == 4)
-            {
-                for (; i < len; i++)
-                {
-                    if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                    if (--_ticks <= 0) Checkpoint();
-                    if (!fb1(this, cb, JsValue.LoadNumber(v), budget)) { earlyExit = true; earlyResult = JsValue.False; return true; }
-                }
-                return true;
-            }
-            if (kind == 1 && mapItems != null)
-            {
-                for (; i < len; i++)
-                {
-                    if (!arr.TryGetElement((uint)i, out var v) || !v.IsNumber) return false;
-                    if (--_ticks <= 0) Checkpoint();
-                    mapItems[i] = JsValue.FromBool(fb1(this, cb, JsValue.LoadNumber(v), budget));
-                }
-                return true;
-            }
+            return true;
         }
-        return false;
+        finally
+        {
+            PopFrame(f);
+        }
+    }
+
+    /// <summary>Hoisted JIT loop for <c>Array.prototype.find</c>/<c>findIndex</c>/<c>findLast</c>/<c>findLastIndex</c>.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool TryRunJitArrayFind(
+        JsArray arr, JsClosure cb, in JsValue thisArg, in JsValue self,
+        bool fromEnd, bool returnIndex, ref long n, long len, out bool matched, out JsValue matchResult)
+    {
+        matched = false;
+        matchResult = default;
+        if (!ReferenceEquals(Realm, cb.Realm)) return false;
+        if (!EnsureCallbackJitCompiled(cb, len - n)) return false;
+        var fb = cb.Feedback;
+
+        if (fb.JitFastEntry is JsJitFastB1 fb1)
+        {
+            int budget = JitFastCallBudget();
+            for (; n < len; n++)
+            {
+                long idx = fromEnd ? len - 1 - n : n;
+                if (!arr.TryGetElement((uint)idx, out var v) || !v.IsNumber) goto FallThroughFrame;
+                if (--_ticks <= 0) Checkpoint();
+                if (fb1(this, cb, JsValue.LoadNumber(v), budget))
+                {
+                    matched = true;
+                    matchResult = returnIndex ? new JsValue(idx) : v;
+                    return true;
+                }
+            }
+            return true;
+        }
+
+    FallThroughFrame:
+        var f = BeginJitCallbackFrame(cb, in thisArg, len - n);
+        if (f == null) return false;
+        try
+        {
+            var t = cb.Template;
+            int pc = t.ParamCount < 3 ? t.ParamCount : 3;
+            int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+            var cbEnv = cb.Env;
+            var regs = f.Regs;
+            int b = f.Base;
+            if (pc > 2) JsValue.Store(ref regs[b + 2], self);
+
+            for (; n < len; n++)
+            {
+                long idx = fromEnd ? len - 1 - n : n;
+                JsValue v;
+                var curItems = arr.Items;
+                if (arr.Dense && (uint)idx < (uint)arr.Length && (uint)idx < (uint)curItems.Length)
+                {
+                    v = curItems[(int)idx];
+                    if (v.Bits == JsValue.EmptyBits) return false;
+                }
+                else if (!arr.TryGetElement((uint)idx, out v))
+                {
+                    return false;
+                }
+
+                if (--_ticks <= 0) Checkpoint();
+                if (pc > 0)
+                {
+                    JsValue.Store(ref regs[b], v);
+                    if (pc > 1)
+                    {
+                        JsValue.StoreNumber(ref regs[b + 1], idx);
+                        if (pc > 2 && !ReferenceEquals(regs[b + 2].Ref, self.Ref)) JsValue.Store(ref regs[b + 2], self);
+                    }
+                }
+                for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+                f.Pc = 0;
+                if (!ReferenceEquals(f.Env, cbEnv)) f.Env = cbEnv;
+                if (f.EnvDepth != 0) f.EnvDepth = 0;
+
+                var jitEntry = fb.JitEntry;
+                if (jitEntry == null) return false;
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
+
+                var r = jitEntry(this, f);
+                if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
+                if (TruthyInline(r))
+                {
+                    matched = true;
+                    matchResult = returnIndex ? new JsValue(idx) : v;
+                    return true;
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            PopFrame(f);
+        }
+    }
+
+    /// <summary>Hoisted single-frame JIT loop for <c>Array.from(arrayLike, mapFn, thisArg)</c>.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool TryRunJitArrayFrom(
+        JsObject source, JsClosure cb, in JsValue thisArg, ref long i, long len,
+        JsValue[] buf, ref int count, int limit)
+    {
+        if (!ReferenceEquals(Realm, cb.Realm)) return false;
+        if (!EnsureCallbackJitCompiled(cb, len - i)) return false;
+        var f = BeginJitCallbackFrame(cb, in thisArg, len - i);
+        if (f == null) return false;
+        try
+        {
+            var fb = cb.Feedback;
+            var t = cb.Template;
+            int pc = t.ParamCount < 2 ? t.ParamCount : 2;
+            int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+            var cbEnv = cb.Env;
+            var regs = f.Regs;
+            int b = f.Base;
+            bool plainObj = source.GetType() == typeof(JsObject);
+            var jsArr = source as JsArray;
+
+            for (; i < len; i++)
+            {
+                JsValue v;
+                if (plainObj && source.Dict == null && !source.Shape.HasIndexKeys && !JsArray.ProtoChainMayHaveIndices(source.Proto))
+                {
+                    v = JsValue.Undefined;
+                }
+                else if (jsArr != null && jsArr.TryGetElement((uint)i, out var elem))
+                {
+                    v = elem;
+                }
+                else
+                {
+                    return false;
+                }
+
+                if (--_ticks <= 0) Checkpoint();
+                if (pc > 0)
+                {
+                    JsValue.Store(ref regs[b], v);
+                    if (pc > 1) JsValue.StoreNumber(ref regs[b + 1], i);
+                }
+                for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+                f.Pc = 0;
+                if (!ReferenceEquals(f.Env, cbEnv)) f.Env = cbEnv;
+                if (f.EnvDepth != 0) f.EnvDepth = 0;
+
+                var jitEntry = fb.JitEntry;
+                if (jitEntry == null) return false;
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
+
+                var r = jitEntry(this, f);
+                if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
+                JsValue.Store(ref buf[count++], r);
+                if (count == limit) { i++; return false; }
+            }
+            return true;
+        }
+        finally
+        {
+            PopFrame(f);
+        }
     }
 
     /// <summary>
-    /// Runs a dense numeric <c>Array.prototype.reduce</c>/<c>reduceRight</c> loop directly against a Tier 2 unboxed
-    /// <see cref="JsJitFastD2"/> delegate, keeping <c>double acc</c> unboxed in an XMM register across the entire array.
+    /// Runs a dense <c>Array.prototype.reduce</c>/<c>reduceRight</c> loop either via an unboxed <see cref="JsJitFastD2"/>
+    /// delegate OR via a single hoisted <see cref="Frame"/> against <c>JitEntry</c>.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    internal bool TryRunJitArrayReduce(JsArray arr, JsClosure cb, ref long k, long len, bool right, ref JsValue acc)
+    internal bool TryRunJitArrayReduce(JsArray arr, JsClosure cb, in JsValue self, ref long k, long len, bool right, ref JsValue acc)
     {
-        if (!ReferenceEquals(Realm, cb.Realm) || !acc.IsNumber || cb.Feedback.JitFastEntry is not JsJitFastD2 f2) return false;
-        int budget = JitFastCallBudget();
-        double dAcc = JsValue.LoadNumber(acc);
+        if (!ReferenceEquals(Realm, cb.Realm)) return false;
+        if (!EnsureCallbackJitCompiled(cb, len - k)) return false;
+        var fb = cb.Feedback;
+
+        if (acc.IsNumber && fb.JitFastEntry is JsJitFastD2 f2)
+        {
+            int budget = JitFastCallBudget();
+            double dAcc = JsValue.LoadNumber(acc);
+            var items = arr.Items;
+            bool contiguous = !arr.IsQueue && len <= items.Length && arr.Length >= (uint)len;
+            try
+            {
+                for (; k < len; k++)
+                {
+                    long idx = right ? len - 1 - k : k;
+                    JsValue v;
+                    if (contiguous) { v = items[(int)idx]; if (v.Bits <= 15) { acc = new JsValue(dAcc); goto FallThroughFrame; } }
+                    else if (!arr.TryGetElement((uint)idx, out v) || !v.IsNumber) { acc = new JsValue(dAcc); goto FallThroughFrame; }
+                    if (--_ticks <= 0) Checkpoint();
+                    dAcc = f2(this, cb, dAcc, JsValue.LoadNumber(v), budget);
+                }
+                acc = new JsValue(dAcc);
+                return true;
+            }
+            catch (JitFastCallBailoutException ex)
+            {
+                acc = ex.Value;
+                k++;
+                return false;
+            }
+        }
+
+    FallThroughFrame:
+        var f = BeginJitCallbackFrame(cb, JsValue.Undefined, len - k);
+        if (f == null) return false;
         try
         {
+            var t = cb.Template;
+            int pc = t.ParamCount < 4 ? t.ParamCount : 4;
+            int initEnd = t.InitUndefEnd < 0 ? t.RegisterCount : t.InitUndefEnd;
+            var cbEnv = cb.Env;
+            var regs = f.Regs;
+            int b = f.Base;
+            if (pc > 3) JsValue.Store(ref regs[b + 3], self);
+
             for (; k < len; k++)
             {
                 long idx = right ? len - 1 - k : k;
-                if (!arr.TryGetElement((uint)idx, out var v) || !v.IsNumber) { acc = new JsValue(dAcc); return false; }
+                JsValue v;
+                var curItems = arr.Items;
+                if (arr.Dense && (uint)idx < (uint)arr.Length && (uint)idx < (uint)curItems.Length)
+                {
+                    v = curItems[(int)idx];
+                    if (v.Bits == JsValue.EmptyBits) return false;
+                }
+                else if (!arr.TryGetElement((uint)idx, out v))
+                {
+                    return false;
+                }
+
                 if (--_ticks <= 0) Checkpoint();
-                dAcc = f2(this, cb, dAcc, JsValue.LoadNumber(v), budget);
+                if (pc > 0)
+                {
+                    JsValue.Store(ref regs[b], acc);
+                    if (pc > 1)
+                    {
+                        JsValue.Store(ref regs[b + 1], v);
+                        if (pc > 2)
+                        {
+                            JsValue.StoreNumber(ref regs[b + 2], idx);
+                            if (pc > 3 && !ReferenceEquals(regs[b + 3].Ref, self.Ref)) JsValue.Store(ref regs[b + 3], self);
+                        }
+                    }
+                }
+                for (int j = pc; j < initEnd; j++) regs[b + j] = default;
+                f.Pc = 0;
+                if (!ReferenceEquals(f.Env, cbEnv)) f.Env = cbEnv;
+                if (f.EnvDepth != 0) f.EnvDepth = 0;
+
+                var jitEntry = fb.JitEntry;
+                if (jitEntry == null) return false;
+                if (fb.JitTier == 1 && ++fb.Hotness >= _jitTier2Threshold)
+                    jitEntry = JitUpgradeTier2Slow(f, fb) ?? jitEntry;
+
+                var r = jitEntry(this, f);
+                if (r.Bits == JsValue.EmptyBits) throw new JsThrowException(TakePending());
+                acc = r;
             }
-            acc = new JsValue(dAcc);
             return true;
         }
-        catch (JitFastCallBailoutException ex)
+        finally
         {
-            acc = ex.Value;
-            k++;
-            return false;
+            PopFrame(f);
         }
     }
 
@@ -1024,6 +1532,47 @@ internal sealed partial class Vm
         if (ov.IsObject) { SetElemKeyed(ov, kv, value, strict, ref ic); return; }
         if (ov.IsNullOrUndefined && (kv.IsString || kv.IsNumber)) throw new JsThrowException(NullishSetError(ov, kv));
         SetElemSlow(ov, kv, value, strict);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitDelProp(in JsValue ov, string prop, bool strict)
+    {
+        var obj = ov.IsObject ? Unsafe.As<JsObject>(ov.Ref!) : Operations.ToObject(Realm, ov);
+        bool ok = obj.Delete(new PropertyKey(prop));
+        if (!ok && strict) throw JsErrors.TypeError(Realm, $"Cannot delete property '{prop}'");
+        return JsValue.FromBool(ok);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitDelElem(in JsValue ov, in JsValue kv, bool strict)
+    {
+        var obj = ov.IsObject ? Unsafe.As<JsObject>(ov.Ref!) : Operations.ToObject(Realm, ov);
+        var key = kv.IsString ? new PropertyKey(kv.AsStringUnchecked) : Operations.ToPropertyKey(Realm, kv);
+        bool ok = obj.Delete(key);
+        if (!ok && strict) throw JsErrors.TypeError(Realm, $"Cannot delete property '{key}'");
+        return JsValue.FromBool(ok);
+    }
+
+    /// <summary>Fast element append (<c>arr[arr.length] = v</c>) on a pristine dense array.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryArrayAppend(JsArray arr, uint idx, in JsValue value)
+    {
+        if (idx == arr.Length && idx < uint.MaxValue - 1 && arr.LengthWritable && arr.Extensible && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+        {
+            arr.Push(value);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Fast string character element read (<c>str[idx]</c>) returning <see cref="JsValue.Empty"/> if out-of-bounds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue JitTryStringGetElem(in JsValue str, int idx)
+    {
+        if (str.Ref is string s)
+            return (uint)idx < (uint)s.Length ? new JsValue(Realm.CharString(s[idx])) : JsValue.Empty;
+        string flat = str.AsStringUnchecked;
+        return (uint)idx < (uint)flat.Length ? new JsValue(Realm.CharString(flat[idx])) : JsValue.Empty;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1058,6 +1607,74 @@ internal sealed partial class Vm
     internal JsValue JitAddSlow(in JsValue a, in JsValue b) => Operations.Add(Realm, a, b);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitAddConst(in JsValue a, in JsValue k)
+    {
+        if (a.IsNumber && k.IsString)
+        {
+            string s = NumberFormatting.ToString(JsValue.LoadNumber(a)) + k.AsStringUnchecked;
+            Realm.ChargeOutput(s.Length);
+            return new JsValue(s);
+        }
+        return Operations.Add(Realm, a, k);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitAddConstInt32(int a, in JsValue k)
+    {
+        if (k.IsString)
+        {
+            string s = NumberFormatting.IntToString(a) + k.AsStringUnchecked;
+            Realm.ChargeOutput(s.Length);
+            return new JsValue(s);
+        }
+        return Operations.Add(Realm, new JsValue(a), k);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitAddConstDouble(double a, in JsValue k)
+    {
+        if (k.IsString)
+        {
+            string s = NumberFormatting.ToString(a) + k.AsStringUnchecked;
+            Realm.ChargeOutput(s.Length);
+            return new JsValue(s);
+        }
+        return Operations.Add(Realm, new JsValue(a), k);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitToString(in JsValue a) => a.IsString ? a : new JsValue(Operations.ToString(Realm, a));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitInt32ToString(int a) => new JsValue(NumberFormatting.IntToString(a));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitDoubleToString(double a) => new JsValue(NumberFormatting.ToString(a));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool JitIn(in JsValue key, in JsValue obj) => Operations.HasProperty(Realm, obj, key);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitInNoThrow(in JsValue key, in JsValue obj)
+    {
+        try { return JsValue.FromBool(Operations.HasProperty(Realm, obj, key)); }
+        catch (JsThrowException ex) { return Raise(ex.Value); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool JitInstanceOf(in JsValue lhs, in JsValue rhs) => Operations.InstanceOf(Realm, lhs, rhs);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal JsValue JitInstanceOfNoThrow(in JsValue lhs, in JsValue rhs)
+    {
+        try { return JsValue.FromBool(Operations.InstanceOf(Realm, lhs, rhs)); }
+        catch (JsThrowException ex) { return Raise(ex.Value); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool JitLooseEquals(in JsValue a, in JsValue b) => Operations.LooseEquals(Realm, a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     internal JsValue JitArithSlow(Op op, in JsValue a, in JsValue b) => BigIntOps.Arith(Realm, op, a, b);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1086,6 +1703,9 @@ internal sealed partial class Vm
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal JsValue JitPlusSlow(in JsValue a) => new JsValue(Operations.ToNumber(Realm, a));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitPlusDoubleSlow(in JsValue a) => Operations.ToNumber(Realm, a);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal JsValue JitToNumericSlow(in JsValue a) => Operations.ToNumericValue(Realm, a);
@@ -1157,7 +1777,7 @@ internal sealed partial class Vm
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal int JitRareOp(Frame f, int pc) => RareOp(f, pc);
 
-    // ------------------------------------------------------------------ Math intrinsic helpers for JIT
+    // ------------------------------------------------------------------ Math / String / Number / Map / Set / DataView intrinsic helpers for JIT
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static double JitMathRound(double x)
@@ -1168,6 +1788,17 @@ internal sealed partial class Vm
         double fl = Math.Floor(x);
         if (fl == x) return x;
         return x - fl >= 0.5 ? fl + 1 : fl;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double JitMathSign(double x) => double.IsNaN(x) ? double.NaN : x > 0 ? 1.0 : x < 0 ? -1.0 : x;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double JitMathHypot2(double a, double b)
+    {
+        if (double.IsInfinity(a) || double.IsInfinity(b)) return double.PositiveInfinity;
+        if (double.IsNaN(a) || double.IsNaN(b)) return double.NaN;
+        return Math.Sqrt(a * a + b * b);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1193,6 +1824,12 @@ internal sealed partial class Vm
     internal static double JitMathMax3(double a, double b, double c) => JitMathMax2(JitMathMax2(a, b), c);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double JitMathMin4(double a, double b, double c, double d) => JitMathMin2(JitMathMin3(a, b, c), d);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double JitMathMax4(double a, double b, double c, double d) => JitMathMax2(JitMathMax3(a, b, c), d);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static double JitStringCharCodeAt(in JsValue str, int idx)
     {
         if (str.Ref is string s)
@@ -1200,6 +1837,27 @@ internal sealed partial class Vm
         string flat = str.AsStringUnchecked;
         return (uint)idx < (uint)flat.Length ? (double)flat[idx] : double.NaN;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue JitStringCharAt(in JsValue str, int idx)
+    {
+        string s = str.Ref as string ?? str.AsStringUnchecked;
+        return (uint)idx < (uint)s.Length ? new JsValue(Realm.CharString(s[idx])) : JsValue.EmptyString;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static JsValue JitStringCodePointAt(in JsValue str, int idx)
+    {
+        string s = str.Ref as string ?? str.AsStringUnchecked;
+        if ((uint)idx >= (uint)s.Length) return JsValue.Undefined;
+        if (char.IsHighSurrogate(s[idx]) && idx + 1 < s.Length && char.IsLowSurrogate(s[idx + 1]))
+            return new JsValue(char.ConvertToUtf32(s[idx], s[idx + 1]));
+        return new JsValue((double)s[idx]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal JsValue JitStringFromCharCode(double x) =>
+        new JsValue(Realm.CharString((char)Operations.DoubleToInt32(x)));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static double JitMathClz32(double x)
@@ -1213,6 +1871,242 @@ internal sealed partial class Vm
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static double JitMathImul(double a, double b) => Operations.DoubleToInt32(a) * Operations.DoubleToInt32(b);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitNumberIsFinite(double d) => double.IsFinite(d);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitNumberIsNaN(double d) => double.IsNaN(d);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitNumberIsInteger(double d) => double.IsFinite(d) && Math.Truncate(d) == d;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitNumberIsSafeInteger(double d) => double.IsFinite(d) && Math.Truncate(d) == d && Math.Abs(d) <= 9007199254740991.0;
+
+    // ---- Guarded Map / Set / Array.pop / DataView helpers (return false on incompatible receiver / out-of-bounds so caller runs general builtin)
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryArrayPop(in JsValue receiver, out JsValue result)
+    {
+        if (receiver.IsObject && receiver.Ref is JsArray arr && arr.Dense && arr.LengthWritable && !arr.IsQueue && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+        {
+            uint len = arr.Length;
+            if (len == 0) { result = JsValue.Undefined; return true; }
+            uint last = len - 1;
+            if (last < (uint)arr.Items.Length)
+            {
+                var v = arr.Items[last];
+                if (v.Bits != JsValue.EmptyBits)
+                {
+                    arr.Items[last] = JsValue.Empty;
+                    arr.Length = last;
+                    result = v;
+                    return true;
+                }
+            }
+        }
+        result = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryMapGet(in JsValue receiver, in JsValue key, out JsValue result)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            result = m.Table.TryGet(in key, out var v) ? v : JsValue.Undefined;
+            return true;
+        }
+        result = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryMapGetDouble(in JsValue receiver, double key, out JsValue result)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            var kv = new JsValue(key);
+            result = m.Table.TryGet(in kv, out var v) ? v : JsValue.Undefined;
+            return true;
+        }
+        result = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryMapHas(in JsValue receiver, in JsValue key, out bool has)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            has = m.Table.Has(in key);
+            return true;
+        }
+        has = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryMapHasDouble(in JsValue receiver, double key, out bool has)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            var kv = new JsValue(key);
+            has = m.Table.Has(in kv);
+            return true;
+        }
+        has = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool JitTryMapSet(in JsValue receiver, in JsValue key, in JsValue val)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            m.Table.Set(Realm, key, val);
+            return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryMapDelete(in JsValue receiver, in JsValue key, out bool deleted)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: false } m)
+        {
+            deleted = m.Table.Delete(in key);
+            return true;
+        }
+        deleted = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTrySetHas(in JsValue receiver, in JsValue key, out bool has)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            has = s.Table.Has(in key);
+            return true;
+        }
+        has = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTrySetHasDouble(in JsValue receiver, double key, out bool has)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            var kv = new JsValue(key);
+            has = s.Table.Has(in kv);
+            return true;
+        }
+        has = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool JitTrySetAdd(in JsValue receiver, in JsValue key)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            s.Table.Set(Realm, key, key);
+            return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool JitTrySetAddDouble(in JsValue receiver, double key)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            var kv = new JsValue(key);
+            s.Table.Set(Realm, kv, kv);
+            return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTrySetDelete(in JsValue receiver, in JsValue key, out bool deleted)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            deleted = s.Table.Delete(in key);
+            return true;
+        }
+        deleted = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTrySetDeleteDouble(in JsValue receiver, double key, out bool deleted)
+    {
+        if (receiver.IsObject && receiver.Ref is JsMap { IsSet: true } s)
+        {
+            var kv = new JsValue(key);
+            deleted = s.Table.Delete(in kv);
+            return true;
+        }
+        deleted = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryDataViewGet(in JsValue receiver, int offset, bool littleEndian, int kind, out double result)
+    {
+        if (offset >= 0 && receiver.IsObject && receiver.Ref is JsDataView dv && !dv.IsOutOfBounds)
+        {
+            int size = kind == 2 ? 8 : 4;
+            if ((long)offset + size <= dv.ByteLength)
+            {
+                var span = dv.Buffer.Data.AsSpan(dv.ByteOffset + offset, size);
+                if (kind == 0)
+                {
+                    result = littleEndian ? BinaryPrimitives.ReadInt32LittleEndian(span) : BinaryPrimitives.ReadInt32BigEndian(span);
+                    return true;
+                }
+                if (kind == 1)
+                {
+                    result = littleEndian ? BinaryPrimitives.ReadUInt32LittleEndian(span) : BinaryPrimitives.ReadUInt32BigEndian(span);
+                    return true;
+                }
+                double d = littleEndian ? BinaryPrimitives.ReadDoubleLittleEndian(span) : BinaryPrimitives.ReadDoubleBigEndian(span);
+                result = double.IsNaN(d) ? JsValue.CanonicalNaN : d;
+                return true;
+            }
+        }
+        result = 0;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool JitTryDataViewSet(in JsValue receiver, int offset, double val, bool littleEndian, int kind)
+    {
+        if (offset >= 0 && receiver.IsObject && receiver.Ref is JsDataView dv && !dv.Buffer.Immutable && !dv.IsOutOfBounds)
+        {
+            int size = kind == 2 ? 8 : 4;
+            if ((long)offset + size <= dv.ByteLength)
+            {
+                var span = dv.Buffer.Data.AsSpan(dv.ByteOffset + offset, size);
+                if (kind < 2)
+                {
+                    uint u = (uint)Operations.DoubleToInt32(val);
+                    if (littleEndian) BinaryPrimitives.WriteUInt32LittleEndian(span, u);
+                    else BinaryPrimitives.WriteUInt32BigEndian(span, u);
+                    return true;
+                }
+                if (littleEndian) BinaryPrimitives.WriteDoubleLittleEndian(span, val);
+                else BinaryPrimitives.WriteDoubleBigEndian(span, val);
+                return true;
+            }
+        }
+        return false;
+    }
 
     // ------------------------------------------------------------------ Fast-call monkey-patch fallback helpers
 
@@ -1235,6 +2129,7 @@ internal sealed partial class Vm
 
     [InlineArray(2)] private struct FastArgs2 { private JsValue _e0; }
     [InlineArray(3)] private struct FastArgs3 { private JsValue _e0; }
+    [InlineArray(4)] private struct FastArgs4 { private JsValue _e0; }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal double JitCallFallbackD2(JsValue fn, double a0, double a1)
@@ -1255,6 +2150,64 @@ internal sealed partial class Vm
         args[1] = new JsValue(a1);
         args[2] = new JsValue(a2);
         var r = CallValue(fn, JsValue.Undefined, args);
+        if (r.IsNumber) return r.Num;
+        throw new JitFastCallBailoutException(r);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitCallFallbackD4(JsValue fn, double a0, double a1, double a2, double a3)
+    {
+        FastArgs4 args = default;
+        args[0] = new JsValue(a0);
+        args[1] = new JsValue(a1);
+        args[2] = new JsValue(a2);
+        args[3] = new JsValue(a3);
+        var r = CallValue(fn, JsValue.Undefined, args);
+        if (r.IsNumber) return r.Num;
+        throw new JitFastCallBailoutException(r);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitCallMethodFallbackD1(JsValue fn, JsValue receiver, double a0)
+    {
+        var v0 = new JsValue(a0);
+        var r = CallValue(fn, receiver, new ReadOnlySpan<JsValue>(in v0));
+        if (r.IsNumber) return r.Num;
+        throw new JitFastCallBailoutException(r);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitCallMethodFallbackD2(JsValue fn, JsValue receiver, double a0, double a1)
+    {
+        FastArgs2 args = default;
+        args[0] = new JsValue(a0);
+        args[1] = new JsValue(a1);
+        var r = CallValue(fn, receiver, args);
+        if (r.IsNumber) return r.Num;
+        throw new JitFastCallBailoutException(r);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitCallMethodFallbackD3(JsValue fn, JsValue receiver, double a0, double a1, double a2)
+    {
+        FastArgs3 args = default;
+        args[0] = new JsValue(a0);
+        args[1] = new JsValue(a1);
+        args[2] = new JsValue(a2);
+        var r = CallValue(fn, receiver, args);
+        if (r.IsNumber) return r.Num;
+        throw new JitFastCallBailoutException(r);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal double JitCallMethodFallbackD4(JsValue fn, JsValue receiver, double a0, double a1, double a2, double a3)
+    {
+        FastArgs4 args = default;
+        args[0] = new JsValue(a0);
+        args[1] = new JsValue(a1);
+        args[2] = new JsValue(a2);
+        args[3] = new JsValue(a3);
+        var r = CallValue(fn, receiver, args);
         if (r.IsNumber) return r.Num;
         throw new JitFastCallBailoutException(r);
     }

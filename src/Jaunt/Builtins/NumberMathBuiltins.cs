@@ -6,6 +6,11 @@ namespace Jaunt.Runtime;
 
 internal static class NumberBuiltins
 {
+    internal static readonly NativeFn IsIntegerFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num);
+    internal static readonly NativeFn IsSafeIntegerFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num && Math.Abs(a[0].Num) <= 9007199254740991.0);
+    internal static readonly NativeFn IsFiniteFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num));
+    internal static readonly NativeFn IsNaNFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsNaN(a[0].Num));
+
     public static void Setup(Realm r)
     {
         var proto = new JsPrimitiveWrapper(r, r.ObjectPrototype, JsValue.Zero);
@@ -31,10 +36,10 @@ internal static class NumberBuiltins
         ctor.AddOwnProperty("NaN", JsValue.NaN, PropFlags.None);
         ctor.AddOwnProperty("POSITIVE_INFINITY", new JsValue(double.PositiveInfinity), PropFlags.None);
         ctor.AddOwnProperty("NEGATIVE_INFINITY", new JsValue(double.NegativeInfinity), PropFlags.None);
-        r.Method(ctor, "isInteger", 1, static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num));
-        r.Method(ctor, "isSafeInteger", 1, static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num && Math.Abs(a[0].Num) <= 9007199254740991.0));
-        r.Method(ctor, "isFinite", 1, static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num)));
-        r.Method(ctor, "isNaN", 1, static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsNaN(a[0].Num)));
+        r.Method(ctor, "isInteger", 1, IsIntegerFn);
+        r.Method(ctor, "isSafeInteger", 1, IsSafeIntegerFn);
+        r.Method(ctor, "isFinite", 1, IsFiniteFn);
+        r.Method(ctor, "isNaN", 1, IsNaNFn);
         // Number.parseFloat / parseInt are the same function objects as the globals
         r.Ensure(IntrinsicGroup.Globals);
         ctor.DefineHidden("parseFloat", r.GlobalObject.Get("parseFloat"));
@@ -166,6 +171,24 @@ internal static class MathBuiltins
     internal static readonly NativeFn TruncFn = static (in NativeArgs a) => new JsValue(Math.Truncate(Arg0(a)));
     internal static readonly NativeFn RoundFn = static (in NativeArgs a) => new JsValue(Vm.JitMathRound(Arg0(a)));
     internal static readonly NativeFn Clz32Fn = static (in NativeArgs a) => new JsValue(Vm.JitMathClz32(Arg0(a)));
+    internal static readonly NativeFn SignFn = static (in NativeArgs a) => new JsValue(Vm.JitMathSign(Arg0(a)));
+    internal static readonly NativeFn CbrtFn = static (in NativeArgs a) => new JsValue(Math.Cbrt(Arg0(a)));
+    internal static readonly NativeFn TanFn = static (in NativeArgs a) => new JsValue(Math.Tan(Arg0(a)));
+    internal static readonly NativeFn Log10Fn = static (in NativeArgs a) => new JsValue(Math.Log10(Arg0(a)));
+    internal static readonly NativeFn Log2Fn = static (in NativeArgs a) => new JsValue(Math.Log2(Arg0(a)));
+    internal static readonly NativeFn HypotFn = static (in NativeArgs a) =>
+    {
+        double sum = 0;
+        bool inf = false, nan = false;
+        foreach (var v in a.Args)
+        {
+            double d = Operations.ToNumber(a.Realm, v);
+            if (double.IsInfinity(d)) inf = true;
+            if (double.IsNaN(d)) nan = true;
+            sum += d * d;
+        }
+        return new JsValue(inf ? double.PositiveInfinity : nan ? double.NaN : Math.Sqrt(sum));
+    };
 
     internal static readonly NativeFn Atan2Fn = static (in NativeArgs a) => new JsValue(Math.Atan2(Operations.ToNumber(a.Realm, a[0]), Operations.ToNumber(a.Realm, a[1])));
     internal static readonly NativeFn PowFn = static (in NativeArgs a) => new JsValue(Pow(Operations.ToNumber(a.Realm, a[0]), Operations.ToNumber(a.Realm, a[1])));
@@ -204,6 +227,11 @@ internal static class MathBuiltins
         return Math.Pow(a, b);
     }
 
+    internal static readonly NativeFn IsIntegerFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num);
+    internal static readonly NativeFn IsSafeIntegerFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num) && Math.Truncate(a[0].Num) == a[0].Num && Math.Abs(a[0].Num) <= 9007199254740991.0);
+    internal static readonly NativeFn IsFiniteFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsFinite(a[0].Num));
+    internal static readonly NativeFn IsNaNFn = static (in NativeArgs a) => JsValue.FromBool(a[0].IsNumber && double.IsNaN(a[0].Num));
+
     public static void Setup(Realm r)
     {
         var m = new JsObject(r, r.ObjectPrototype);
@@ -225,7 +253,7 @@ internal static class MathBuiltins
         r.Method(m, "asinh", 1, static (in NativeArgs a) => new JsValue(Math.Asinh(Arg0(a))));
         r.Method(m, "atan", 1, static (in NativeArgs a) => new JsValue(Math.Atan(Arg0(a))));
         r.Method(m, "atanh", 1, static (in NativeArgs a) => new JsValue(Math.Atanh(Arg0(a))));
-        r.Method(m, "cbrt", 1, static (in NativeArgs a) => new JsValue(Math.Cbrt(Arg0(a))));
+        r.Method(m, "cbrt", 1, CbrtFn);
         r.Method(m, "ceil", 1, CeilFn);
         r.Method(m, "cos", 1, CosFn);
         r.Method(m, "cosh", 1, static (in NativeArgs a) => new JsValue(Math.Cosh(Arg0(a))));
@@ -235,13 +263,13 @@ internal static class MathBuiltins
         r.Method(m, "fround", 1, FroundFn);
         r.Method(m, "log", 1, LogFn);
         r.Method(m, "log1p", 1, static (in NativeArgs a) => { double x = Arg0(a); return new JsValue(Math.Abs(x) < 1e-5 ? x - x * x / 2 + x * x * x / 3 : Math.Log(1 + x)); });
-        r.Method(m, "log10", 1, static (in NativeArgs a) => new JsValue(Math.Log10(Arg0(a))));
-        r.Method(m, "log2", 1, static (in NativeArgs a) => new JsValue(Math.Log2(Arg0(a))));
-        r.Method(m, "sign", 1, static (in NativeArgs a) => { double x = Arg0(a); return new JsValue(double.IsNaN(x) ? double.NaN : x > 0 ? 1 : x < 0 ? -1 : x); });
+        r.Method(m, "log10", 1, Log10Fn);
+        r.Method(m, "log2", 1, Log2Fn);
+        r.Method(m, "sign", 1, SignFn);
         r.Method(m, "sin", 1, SinFn);
         r.Method(m, "sinh", 1, static (in NativeArgs a) => new JsValue(Math.Sinh(Arg0(a))));
         r.Method(m, "sqrt", 1, SqrtFn);
-        r.Method(m, "tan", 1, static (in NativeArgs a) => new JsValue(Math.Tan(Arg0(a))));
+        r.Method(m, "tan", 1, TanFn);
         r.Method(m, "tanh", 1, static (in NativeArgs a) => new JsValue(Math.Tanh(Arg0(a))));
         r.Method(m, "trunc", 1, TruncFn);
         r.Method(m, "round", 1, RoundFn);
@@ -252,19 +280,7 @@ internal static class MathBuiltins
         r.Method(m, "max", 2, MaxFn);
         r.Method(m, "min", 2, MinFn);
         Es2025Builtins.InstallMath(r, m);
-        r.Method(m, "hypot", 2, static (in NativeArgs a) =>
-        {
-            double sum = 0;
-            bool inf = false, nan = false;
-            foreach (var v in a.Args)
-            {
-                double d = Operations.ToNumber(a.Realm, v);
-                if (double.IsInfinity(d)) inf = true;
-                if (double.IsNaN(d)) nan = true;
-                sum += d * d;
-            }
-            return new JsValue(inf ? double.PositiveInfinity : nan ? double.NaN : Math.Sqrt(sum));
-        });
+        r.Method(m, "hypot", 2, HypotFn);
         r.Method(m, "random", 0, static (in NativeArgs a) => new JsValue((_random ??= new Random()).NextDouble()));
     }
 }

@@ -56,6 +56,8 @@ internal static class IlMeta
     public static readonly FieldInfo Vm_ProtoEpoch = F(typeof(Vm), nameof(Vm.ProtoEpoch));
     public static readonly FieldInfo Vm_Ticks = F(typeof(Vm), nameof(Vm._ticks));
     public static readonly FieldInfo Vm_Sp = F(typeof(Vm), nameof(Vm.Sp));
+    public static readonly FieldInfo Vm_SpLimit = F(typeof(Vm), nameof(Vm._spLimit));
+    public static readonly FieldInfo Frame_Argc = F(typeof(Frame), nameof(Frame.Argc));
 
     // ---- Realm / GlobalCell / PropertyMap / Env / ThisBox
     public static readonly FieldInfo Realm_GlobalObject = F(typeof(Realm), nameof(Realm.GlobalObject));
@@ -143,7 +145,11 @@ internal static class IlMeta
     public static readonly MethodInfo Math_Truncate = M(typeof(Math), nameof(Math.Truncate), typeof(double));
     public static readonly MethodInfo Math_Sin = M(typeof(Math), nameof(Math.Sin), typeof(double));
     public static readonly MethodInfo Math_Cos = M(typeof(Math), nameof(Math.Cos), typeof(double));
+    public static readonly MethodInfo Math_Tan = M(typeof(Math), nameof(Math.Tan), typeof(double));
+    public static readonly MethodInfo Math_Cbrt = M(typeof(Math), nameof(Math.Cbrt), typeof(double));
     public static readonly MethodInfo Math_Log = M(typeof(Math), nameof(Math.Log), typeof(double));
+    public static readonly MethodInfo Math_Log10 = M(typeof(Math), nameof(Math.Log10), typeof(double));
+    public static readonly MethodInfo Math_Log2 = M(typeof(Math), nameof(Math.Log2), typeof(double));
     public static readonly MethodInfo Math_Exp = M(typeof(Math), nameof(Math.Exp), typeof(double));
     public static readonly MethodInfo Math_Atan2 = M(typeof(Math), nameof(Math.Atan2), typeof(double), typeof(double));
     public static readonly MethodInfo Realm_ChargeProperty = M(typeof(Realm), nameof(Realm.ChargeProperty));
@@ -162,7 +168,7 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitThrowNullishRead = M(typeof(Vm), nameof(Vm.JitThrowNullishRead), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitThrowNullishSet = M(typeof(Vm), nameof(Vm.JitThrowNullishSet), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitFastCallBudget = M(typeof(Vm), nameof(Vm.JitFastCallBudget));
-    public static readonly MethodInfo Vm_JitFastCallRenewDepth = M(typeof(Vm), nameof(Vm.JitFastCallRenewDepth), typeof(int));
+    public static readonly MethodInfo Vm_JitFastCallProbeStack = M(typeof(Vm), nameof(Vm.JitFastCallProbeStack));
     public static readonly MethodInfo Vm_JitThrowStackOverflow = M(typeof(Vm), nameof(Vm.JitThrowStackOverflow));
 
     public static readonly MethodInfo Vm_JitCallClosure = M(typeof(Vm), nameof(Vm.JitCallClosure), typeof(Frame), typeof(JsClosure), typeof(int), typeof(int), typeof(int));
@@ -184,10 +190,13 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitGetPropSlow = M(typeof(Vm), nameof(Vm.JitGetPropSlow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType());
     public static readonly MethodInfo Vm_JitGetPropSlowNoThrow = M(typeof(Vm), nameof(Vm.JitGetPropSlowNoThrow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType());
     public static readonly MethodInfo Vm_JitCallCachedGetter = M(typeof(Vm), nameof(Vm.JitCallCachedGetter), typeof(Accessor), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitCallCachedGetterNoThrow = M(typeof(Vm), nameof(Vm.JitCallCachedGetterNoThrow), typeof(Accessor), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitSetPropSlow = M(typeof(Vm), nameof(Vm.JitSetPropSlow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType(), typeof(bool));
     public static readonly MethodInfo Vm_JitGrowSlots = M(typeof(Vm), nameof(Vm.JitGrowSlots), typeof(JsObject), typeof(int));
     public static readonly MethodInfo Vm_JitGetElemSlow = M(typeof(Vm), nameof(Vm.JitGetElemSlow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType());
     public static readonly MethodInfo Vm_JitSetElemSlow = M(typeof(Vm), nameof(Vm.JitSetElemSlow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool), typeof(IcEntry).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryArrayAppend = M(typeof(Vm), nameof(Vm.JitTryArrayAppend), typeof(JsArray), typeof(uint), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryStringGetElem = M(typeof(Vm), nameof(Vm.JitTryStringGetElem), typeof(JsValue).MakeByRefType(), typeof(int));
     public static readonly MethodInfo Vm_JitDefinePropK = M(typeof(Vm), nameof(Vm.JitDefinePropK), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType());
     public static readonly MethodInfo Vm_JitDefineFieldK = M(typeof(Vm), nameof(Vm.JitDefineFieldK), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(IcEntry).MakeByRefType());
     public static readonly MethodInfo Vm_JitTypedGetFast = M(typeof(Vm), nameof(Vm.JitTypedGetFast), typeof(JsTypedArray), typeof(double), typeof(JsValue).MakeByRefType());
@@ -196,6 +205,17 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitTypedSetDouble = M(typeof(Vm), nameof(Vm.JitTypedSetDouble), typeof(JsTypedArray), typeof(int), typeof(double));
 
     public static readonly MethodInfo Vm_JitAddSlow = M(typeof(Vm), nameof(Vm.JitAddSlow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitAddConst = M(typeof(Vm), nameof(Vm.JitAddConst), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitAddConstInt32 = M(typeof(Vm), nameof(Vm.JitAddConstInt32), typeof(int), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitAddConstDouble = M(typeof(Vm), nameof(Vm.JitAddConstDouble), typeof(double), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitToString = M(typeof(Vm), nameof(Vm.JitToString), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitInt32ToString = M(typeof(Vm), nameof(Vm.JitInt32ToString), typeof(int));
+    public static readonly MethodInfo Vm_JitDoubleToString = M(typeof(Vm), nameof(Vm.JitDoubleToString), typeof(double));
+    public static readonly MethodInfo Vm_JitIn = M(typeof(Vm), nameof(Vm.JitIn), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitInNoThrow = M(typeof(Vm), nameof(Vm.JitInNoThrow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitInstanceOf = M(typeof(Vm), nameof(Vm.JitInstanceOf), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitInstanceOfNoThrow = M(typeof(Vm), nameof(Vm.JitInstanceOfNoThrow), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitLooseEquals = M(typeof(Vm), nameof(Vm.JitLooseEquals), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitArithSlow = M(typeof(Vm), nameof(Vm.JitArithSlow), typeof(Op), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitArithImmSlow = M(typeof(Vm), nameof(Vm.JitArithImmSlow), typeof(Op), typeof(JsValue).MakeByRefType(), typeof(int));
     public static readonly MethodInfo Vm_JitCompareSlow = M(typeof(Vm), nameof(Vm.JitCompareSlow), typeof(Op), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
@@ -206,11 +226,14 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitTypeof = M(typeof(Vm), nameof(Vm.JitTypeof), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitNegSlow = M(typeof(Vm), nameof(Vm.JitNegSlow), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitPlusSlow = M(typeof(Vm), nameof(Vm.JitPlusSlow), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitPlusDoubleSlow = M(typeof(Vm), nameof(Vm.JitPlusDoubleSlow), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitToNumericSlow = M(typeof(Vm), nameof(Vm.JitToNumericSlow), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitIncSlow = M(typeof(Vm), nameof(Vm.JitIncSlow), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitDecSlow = M(typeof(Vm), nameof(Vm.JitDecSlow), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitToPropertyKey = M(typeof(Vm), nameof(Vm.JitToPropertyKey), typeof(JsValue).MakeByRefType());
     public static readonly MethodInfo Vm_JitToPropertyKeyChk = M(typeof(Vm), nameof(Vm.JitToPropertyKeyChk), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitDelProp = M(typeof(Vm), nameof(Vm.JitDelProp), typeof(JsValue).MakeByRefType(), typeof(string), typeof(bool));
+    public static readonly MethodInfo Vm_JitDelElem = M(typeof(Vm), nameof(Vm.JitDelElem), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool));
 
     public static readonly MethodInfo Vm_JitNewObject = M(typeof(Vm), nameof(Vm.JitNewObject), typeof(int));
     public static readonly MethodInfo Vm_JitNewObjectLiteral = M(typeof(Vm), nameof(Vm.JitNewObjectLiteral), typeof(Frame), typeof(int), typeof(IcEntry).MakeByRefType(), typeof(int), typeof(int));
@@ -227,24 +250,60 @@ internal static class IlMeta
     public static readonly MethodInfo Vm_JitRareOp = M(typeof(Vm), nameof(Vm.JitRareOp), typeof(Frame), typeof(int));
 
     public static readonly MethodInfo Vm_JitMathRound = M(typeof(Vm), nameof(Vm.JitMathRound), typeof(double));
+    public static readonly MethodInfo Vm_JitMathSign = M(typeof(Vm), nameof(Vm.JitMathSign), typeof(double));
+    public static readonly MethodInfo Vm_JitMathHypot2 = M(typeof(Vm), nameof(Vm.JitMathHypot2), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitMathMin2 = M(typeof(Vm), nameof(Vm.JitMathMin2), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitMathMax2 = M(typeof(Vm), nameof(Vm.JitMathMax2), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitMathMin3 = M(typeof(Vm), nameof(Vm.JitMathMin3), typeof(double), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitMathMax3 = M(typeof(Vm), nameof(Vm.JitMathMax3), typeof(double), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitMathMin4 = M(typeof(Vm), nameof(Vm.JitMathMin4), typeof(double), typeof(double), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitMathMax4 = M(typeof(Vm), nameof(Vm.JitMathMax4), typeof(double), typeof(double), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitStringCharCodeAt = M(typeof(Vm), nameof(Vm.JitStringCharCodeAt), typeof(JsValue).MakeByRefType(), typeof(int));
+    public static readonly MethodInfo Vm_JitStringCharAt = M(typeof(Vm), nameof(Vm.JitStringCharAt), typeof(JsValue).MakeByRefType(), typeof(int));
+    public static readonly MethodInfo Vm_JitStringCodePointAt = M(typeof(Vm), nameof(Vm.JitStringCodePointAt), typeof(JsValue).MakeByRefType(), typeof(int));
+    public static readonly MethodInfo Vm_JitStringFromCharCode = M(typeof(Vm), nameof(Vm.JitStringFromCharCode), typeof(double));
     public static readonly MethodInfo Vm_JitMathClz32 = M(typeof(Vm), nameof(Vm.JitMathClz32), typeof(double));
     public static readonly MethodInfo Vm_JitMathFround = M(typeof(Vm), nameof(Vm.JitMathFround), typeof(double));
     public static readonly MethodInfo Vm_JitMathImul = M(typeof(Vm), nameof(Vm.JitMathImul), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitNumberIsFinite = M(typeof(Vm), nameof(Vm.JitNumberIsFinite), typeof(double));
+    public static readonly MethodInfo Vm_JitNumberIsNaN = M(typeof(Vm), nameof(Vm.JitNumberIsNaN), typeof(double));
+    public static readonly MethodInfo Vm_JitNumberIsInteger = M(typeof(Vm), nameof(Vm.JitNumberIsInteger), typeof(double));
+    public static readonly MethodInfo Vm_JitNumberIsSafeInteger = M(typeof(Vm), nameof(Vm.JitNumberIsSafeInteger), typeof(double));
+
+    public static readonly MethodInfo Vm_JitTryArrayPop = M(typeof(Vm), nameof(Vm.JitTryArrayPop), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapGet = M(typeof(Vm), nameof(Vm.JitTryMapGet), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapGetDouble = M(typeof(Vm), nameof(Vm.JitTryMapGetDouble), typeof(JsValue).MakeByRefType(), typeof(double), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapHas = M(typeof(Vm), nameof(Vm.JitTryMapHas), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapHasDouble = M(typeof(Vm), nameof(Vm.JitTryMapHasDouble), typeof(JsValue).MakeByRefType(), typeof(double), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapSet = M(typeof(Vm), nameof(Vm.JitTryMapSet), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryMapDelete = M(typeof(Vm), nameof(Vm.JitTryMapDelete), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTrySetHas = M(typeof(Vm), nameof(Vm.JitTrySetHas), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTrySetHasDouble = M(typeof(Vm), nameof(Vm.JitTrySetHasDouble), typeof(JsValue).MakeByRefType(), typeof(double), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTrySetAdd = M(typeof(Vm), nameof(Vm.JitTrySetAdd), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTrySetAddDouble = M(typeof(Vm), nameof(Vm.JitTrySetAddDouble), typeof(JsValue).MakeByRefType(), typeof(double));
+    public static readonly MethodInfo Vm_JitTrySetDelete = M(typeof(Vm), nameof(Vm.JitTrySetDelete), typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType(), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTrySetDeleteDouble = M(typeof(Vm), nameof(Vm.JitTrySetDeleteDouble), typeof(JsValue).MakeByRefType(), typeof(double), typeof(bool).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryDataViewGet = M(typeof(Vm), nameof(Vm.JitTryDataViewGet), typeof(JsValue).MakeByRefType(), typeof(int), typeof(bool), typeof(int), typeof(double).MakeByRefType());
+    public static readonly MethodInfo Vm_JitTryDataViewSet = M(typeof(Vm), nameof(Vm.JitTryDataViewSet), typeof(JsValue).MakeByRefType(), typeof(int), typeof(double), typeof(bool), typeof(int));
+
     public static readonly MethodInfo Vm_JitCallFallbackD0 = M(typeof(Vm), nameof(Vm.JitCallFallbackD0), typeof(JsValue));
     public static readonly MethodInfo Vm_JitCallFallbackD1 = M(typeof(Vm), nameof(Vm.JitCallFallbackD1), typeof(JsValue), typeof(double));
     public static readonly MethodInfo Vm_JitCallFallbackD2 = M(typeof(Vm), nameof(Vm.JitCallFallbackD2), typeof(JsValue), typeof(double), typeof(double));
     public static readonly MethodInfo Vm_JitCallFallbackD3 = M(typeof(Vm), nameof(Vm.JitCallFallbackD3), typeof(JsValue), typeof(double), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitCallFallbackD4 = M(typeof(Vm), nameof(Vm.JitCallFallbackD4), typeof(JsValue), typeof(double), typeof(double), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitCallMethodFallbackD1 = M(typeof(Vm), nameof(Vm.JitCallMethodFallbackD1), typeof(JsValue), typeof(JsValue), typeof(double));
+    public static readonly MethodInfo Vm_JitCallMethodFallbackD2 = M(typeof(Vm), nameof(Vm.JitCallMethodFallbackD2), typeof(JsValue), typeof(JsValue), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitCallMethodFallbackD3 = M(typeof(Vm), nameof(Vm.JitCallMethodFallbackD3), typeof(JsValue), typeof(JsValue), typeof(double), typeof(double), typeof(double));
+    public static readonly MethodInfo Vm_JitCallMethodFallbackD4 = M(typeof(Vm), nameof(Vm.JitCallMethodFallbackD4), typeof(JsValue), typeof(JsValue), typeof(double), typeof(double), typeof(double), typeof(double));
     public static readonly FieldInfo JitFastCallBailout_Value = F(typeof(JitFastCallBailoutException), nameof(JitFastCallBailoutException.Value));
 
     public static readonly MethodInfo FastD0_Invoke = M(typeof(JsJitFastD0), nameof(JsJitFastD0.Invoke), typeof(Vm), typeof(JsClosure), typeof(int));
     public static readonly MethodInfo FastD1_Invoke = M(typeof(JsJitFastD1), nameof(JsJitFastD1.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(int));
     public static readonly MethodInfo FastD2_Invoke = M(typeof(JsJitFastD2), nameof(JsJitFastD2.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(double), typeof(int));
     public static readonly MethodInfo FastD3_Invoke = M(typeof(JsJitFastD3), nameof(JsJitFastD3.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(double), typeof(double), typeof(int));
+    public static readonly MethodInfo FastD4_Invoke = M(typeof(JsJitFastD4), nameof(JsJitFastD4.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(double), typeof(double), typeof(double), typeof(int));
+    public static readonly MethodInfo FastB1_Invoke = M(typeof(JsJitFastB1), nameof(JsJitFastB1.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(int));
+    public static readonly MethodInfo FastB2_Invoke = M(typeof(JsJitFastB2), nameof(JsJitFastB2.Invoke), typeof(Vm), typeof(JsClosure), typeof(double), typeof(double), typeof(int));
 
     // ---- IL emission helpers
 

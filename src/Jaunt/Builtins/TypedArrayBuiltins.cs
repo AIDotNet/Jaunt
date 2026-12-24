@@ -757,21 +757,28 @@ internal static class TypedArrayBuiltins
         r.Method(proto, "setInt16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Int16));
         r.Method(proto, "getUint16", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint16));
         r.Method(proto, "setUint16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint16));
-        r.Method(proto, "getInt32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Int32));
-        r.Method(proto, "setInt32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Int32));
-        r.Method(proto, "getUint32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint32));
-        r.Method(proto, "setUint32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint32));
+        r.Method(proto, "getInt32", 1, DvGetInt32Fn);
+        r.Method(proto, "setInt32", 2, DvSetInt32Fn);
+        r.Method(proto, "getUint32", 1, DvGetUint32Fn);
+        r.Method(proto, "setUint32", 2, DvSetUint32Fn);
         r.Method(proto, "getFloat16", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float16));
         r.Method(proto, "setFloat16", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float16));
         r.Method(proto, "getFloat32", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float32));
         r.Method(proto, "setFloat32", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float32));
-        r.Method(proto, "getFloat64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.Float64));
-        r.Method(proto, "setFloat64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.Float64));
+        r.Method(proto, "getFloat64", 1, DvGetFloat64Fn);
+        r.Method(proto, "setFloat64", 2, DvSetFloat64Fn);
         r.Method(proto, "getBigInt64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.BigInt64));
         r.Method(proto, "setBigInt64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.BigInt64));
         r.Method(proto, "getBigUint64", 1, static (in NativeArgs a) => DataViewGet(a, TypedKind.BigUint64));
         r.Method(proto, "setBigUint64", 2, static (in NativeArgs a) => DataViewSet(a, TypedKind.BigUint64));
     }
+
+    internal static readonly NativeFn DvGetInt32Fn = static (in NativeArgs a) => DataViewGet(a, TypedKind.Int32);
+    internal static readonly NativeFn DvSetInt32Fn = static (in NativeArgs a) => DataViewSet(a, TypedKind.Int32);
+    internal static readonly NativeFn DvGetUint32Fn = static (in NativeArgs a) => DataViewGet(a, TypedKind.Uint32);
+    internal static readonly NativeFn DvSetUint32Fn = static (in NativeArgs a) => DataViewSet(a, TypedKind.Uint32);
+    internal static readonly NativeFn DvGetFloat64Fn = static (in NativeArgs a) => DataViewGet(a, TypedKind.Float64);
+    internal static readonly NativeFn DvSetFloat64Fn = static (in NativeArgs a) => DataViewSet(a, TypedKind.Float64);
 
     private static JsValue DataViewGet(in NativeArgs a, TypedKind kind)
     {

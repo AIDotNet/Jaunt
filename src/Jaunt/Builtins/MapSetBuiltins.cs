@@ -306,6 +306,14 @@ internal sealed class JsWeakCollection : JsObject
 
 internal static class MapSetBuiltins
 {
+    internal static readonly NativeFn MapGetFn = static (in NativeArgs a) => ThisMap(a, false, "get").Table.TryGet(a[0], out var v) ? v : JsValue.Undefined;
+    internal static readonly NativeFn MapSetFn = static (in NativeArgs a) => { ThisMap(a, false, "set").Table.Set(a.Realm, a[0], a[1]); return a.This; };
+    internal static readonly NativeFn MapHasFn = static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, false, "has").Table.Has(a[0]));
+    internal static readonly NativeFn MapDeleteFn = static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, false, "delete").Table.Delete(a[0]));
+    internal static readonly NativeFn SetAddFn = static (in NativeArgs a) => { ThisMap(a, true, "add").Table.Set(a.Realm, a[0], a[0]); return a.This; };
+    internal static readonly NativeFn SetHasFn = static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, true, "has").Table.Has(a[0]));
+    internal static readonly NativeFn SetDeleteFn = static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, true, "delete").Table.Delete(a[0]));
+
     public static void Setup(Realm r)
     {
         SetupMap(r);
@@ -379,10 +387,10 @@ internal static class MapSetBuiltins
             }
             return JsValue.FromObject(map);
         });
-        r.Method(proto, "get", 1, static (in NativeArgs a) => ThisMap(a, false, "get").Table.TryGet(a[0], out var v) ? v : JsValue.Undefined);
-        r.MapSetFunction = r.MethodEager(proto, "set", 2, static (in NativeArgs a) => { ThisMap(a, false, "set").Table.Set(a.Realm, a[0], a[1]); return a.This; });
-        r.Method(proto, "has", 1, static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, false, "has").Table.Has(a[0])));
-        r.Method(proto, "delete", 1, static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, false, "delete").Table.Delete(a[0])));
+        r.Method(proto, "get", 1, MapGetFn);
+        r.MapSetFunction = r.MethodEager(proto, "set", 2, MapSetFn);
+        r.Method(proto, "has", 1, MapHasFn);
+        r.Method(proto, "delete", 1, MapDeleteFn);
         r.Method(proto, "clear", 0, static (in NativeArgs a) => { ThisMap(a, false, "clear").Table.Clear(); return JsValue.Undefined; });
         r.Getter(proto, "size", "size", static (in NativeArgs a) => new JsValue(ThisMap(a, false, "size").Table.Size));
         r.Method(proto, "forEach", 1, static (in NativeArgs a) =>
@@ -464,9 +472,9 @@ internal static class MapSetBuiltins
         }, proto);
         r.DefineGlobal("Set", JsValue.FromObject(ctor));
         r.Getter(ctor, JsSymbol.Species, "[Symbol.species]", static (in NativeArgs a) => a.This);
-        r.SetAddFunction = r.MethodEager(proto, "add", 1, static (in NativeArgs a) => { ThisMap(a, true, "add").Table.Set(a.Realm, a[0], a[0]); return a.This; });
-        r.Method(proto, "has", 1, static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, true, "has").Table.Has(a[0])));
-        r.Method(proto, "delete", 1, static (in NativeArgs a) => JsValue.FromBool(ThisMap(a, true, "delete").Table.Delete(a[0])));
+        r.SetAddFunction = r.MethodEager(proto, "add", 1, SetAddFn);
+        r.Method(proto, "has", 1, SetHasFn);
+        r.Method(proto, "delete", 1, SetDeleteFn);
         r.Method(proto, "clear", 0, static (in NativeArgs a) => { ThisMap(a, true, "clear").Table.Clear(); return JsValue.Undefined; });
         r.Getter(proto, "size", "size", static (in NativeArgs a) => new JsValue(ThisMap(a, true, "size").Table.Size));
         r.Method(proto, "forEach", 1, static (in NativeArgs a) =>

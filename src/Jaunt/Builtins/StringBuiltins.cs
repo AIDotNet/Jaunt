@@ -20,6 +20,31 @@ internal static class StringBuiltins
         return p < 0 || p >= s.Length ? JsValue.NaN : new JsValue((double)s[(int)p]);
     };
 
+    internal static readonly NativeFn FromCharCodeFn = static (in NativeArgs a) =>
+    {
+        if (a.Length == 1) return new JsValue(a.Realm.CharString((char)Operations.ToUint32(a.Realm, a[0])));
+        var sb = new StringBuilder(a.Length);
+        foreach (var v in a.Args) sb.Append((char)(ushort)Operations.ToUint32(a.Realm, v));
+        return new JsValue(sb.ToString());
+    };
+
+    internal static readonly NativeFn CharAtFn = static (in NativeArgs a) =>
+    {
+        var s = Str(a);
+        double p = Operations.ToIntegerOrInfinity(a.Realm, a[0]);
+        return p < 0 || p >= s.Length ? JsValue.EmptyString : new JsValue(a.Realm.CharString(s[(int)p]));
+    };
+
+    internal static readonly NativeFn CodePointAtFn = static (in NativeArgs a) =>
+    {
+        var s = Str(a);
+        double p = Operations.ToIntegerOrInfinity(a.Realm, a[0]);
+        if (p < 0 || p >= s.Length) return JsValue.Undefined;
+        int i = (int)p;
+        if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) return new JsValue(char.ConvertToUtf32(s[i], s[i + 1]));
+        return new JsValue((double)s[i]);
+    };
+
     public static void Setup(Realm r)
     {
         var proto = new JsStringObject(r, "", r.ObjectPrototype);
@@ -36,13 +61,7 @@ internal static class StringBuiltins
             return JsValue.FromObject(new JsStringObject(realm, s, p));
         }, proto);
         r.DefineGlobal("String", JsValue.FromObject(ctor));
-        r.Method(ctor, "fromCharCode", 1, static (in NativeArgs a) =>
-        {
-            if (a.Length == 1) return new JsValue(a.Realm.CharString((char)Operations.ToUint32(a.Realm, a[0])));
-            var sb = new StringBuilder(a.Length);
-            foreach (var v in a.Args) sb.Append((char)(ushort)Operations.ToUint32(a.Realm, v));
-            return new JsValue(sb.ToString());
-        });
+        r.Method(ctor, "fromCharCode", 1, FromCharCodeFn);
         r.Method(ctor, "fromCodePoint", 1, static (in NativeArgs a) =>
         {
             var sb = new StringBuilder(a.Length);
@@ -71,22 +90,9 @@ internal static class StringBuiltins
 
         r.Method(proto, "toString", 0, static (in NativeArgs a) => new JsValue(ThisString(a, "toString")));
         r.Method(proto, "valueOf", 0, static (in NativeArgs a) => new JsValue(ThisString(a, "valueOf")));
-        r.Method(proto, "charAt", 1, static (in NativeArgs a) =>
-        {
-            var s = Str(a);
-            double p = Operations.ToIntegerOrInfinity(a.Realm, a[0]);
-            return p < 0 || p >= s.Length ? JsValue.EmptyString : new JsValue(a.Realm.CharString(s[(int)p]));
-        });
+        r.Method(proto, "charAt", 1, CharAtFn);
         r.Method(proto, "charCodeAt", 1, CharCodeAtFn);
-        r.Method(proto, "codePointAt", 1, static (in NativeArgs a) =>
-        {
-            var s = Str(a);
-            double p = Operations.ToIntegerOrInfinity(a.Realm, a[0]);
-            if (p < 0 || p >= s.Length) return JsValue.Undefined;
-            int i = (int)p;
-            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) return new JsValue(char.ConvertToUtf32(s[i], s[i + 1]));
-            return new JsValue((double)s[i]);
-        });
+        r.Method(proto, "codePointAt", 1, CodePointAtFn);
         r.Method(proto, "at", 1, static (in NativeArgs a) =>
         {
             var s = Str(a);

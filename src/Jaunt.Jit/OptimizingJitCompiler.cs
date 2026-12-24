@@ -8,24 +8,23 @@ using Jaunt.Runtime;
 namespace Jaunt.Jit;
 
 /// <summary>
-/// Tier 2 Optimizing Type-Specialized IL JIT compiler &amp; Direct Unboxed Fast-Call generator.
+/// Tier 2 Optimizing Web-Promoted IL JIT compiler &amp; Direct Unboxed Fast-Call generator.
 /// <para>
 /// Key optimizations:
 /// <list type="bullet">
-///   <item>Promotes <see cref="RegKind.Int32"/> registers to CLR <c>int</c> locals (CPU GP registers) and
-///         <see cref="RegKind.Double"/> registers to CLR <c>double</c> locals (CPU XMM registers) — eliminating
-///         heap register-file loads/stores, tag checks, and <see cref="JsValue.NumberXor"/> encoding inside hot loops.</item>
-///   <item>Loop-bound-proven overflow-free <c>int32</c> counters + <c>long</c>-checked overflow/negative-zero guards
-///         and native integer <c>%</c> (allowing RyuJIT magic-multiply division for constant divisors).</item>
-///   <item>Unboxed dense <see cref="JsArray"/> and <see cref="JsTypedArray"/> element reads/writes directly
-///         to/from <c>double</c>/<c>int</c> locals without boxing or XOR.</item>
-///   <item>Unboxed inline-cached property loads/stores (<c>GetProp</c>/<c>SetProp</c>) directly to/from unboxed locals.</item>
-///   <item>Guarded inlining of <c>Math.*</c> intrinsics (<c>sqrt</c>, <c>abs</c>, <c>floor</c>, <c>ceil</c>,
-///         <c>trunc</c>, <c>round</c>, <c>sin</c>, <c>cos</c>, <c>log</c>, <c>exp</c>, <c>pow</c>, <c>imul</c>,
-///         <c>min</c>, <c>max</c>, <c>clz32</c>, <c>fround</c>, <c>atan2</c>) and <c>Array.prototype.push</c>.</item>
-///   <item>Unboxed numeric direct Fast-Call &amp; direct IL self-recursion (<see cref="JsJitFastD0"/>..D3) for pure
-///         numeric / recursive functions (such as <c>fib</c>, <c>evalA</c>, math helpers).</item>
-///   <item>Full On-Stack Replacement (OSR) into Tier 2 loops and seamless deoptimization spill back to the interpreter.</item>
+///   <item>Promotes Def-Use Register Webs (<see cref="RegKind.Int32"/> -&gt; CLR <c>int</c>, <see cref="RegKind.Double"/> -&gt; CLR <c>double</c>)
+///         into CPU GP/XMM registers, completely immune to register reuse across sequential scopes/temporaries.</item>
+///   <item>Supports functions with <c>try/catch/finally</c> and <c>for..of</c> exception handlers via zero-CLR-exception
+///         local unwind while keeping inner numeric webs unboxed.</item>
+///   <item>Zero-overflow loop counters and wrapping 32-bit bitwise-truncated expression trees (<c>(a + b) | 0</c>),
+///         plus single-definition constant propagation across loops and magic-multiply <c>%</c>.</item>
+///   <item>Live-only cold deoptimization stubs that never clobber reused registers or extend dead register live ranges.</item>
+///   <item>Unboxed dense <see cref="JsArray"/>, <see cref="JsTypedArray"/>, <see cref="IcKind.KeyedOwnData"/>,
+///         <see cref="IcKind.OwnGetter"/>, String element reads, and <c>DestructArray</c> unboxing.</item>
+///   <item>Guarded inlining of 23 <c>Math.*</c> intrinsics, <c>String.*</c>, <c>Number.is*</c>, <c>Array.push/pop</c>,
+///         <c>Map.*</c>, <c>Set.*</c>, and <c>DataView.*</c> methods.</item>
+///   <item>Direct unboxed Fast-Call &amp; IL self-recursion (<see cref="JsJitFastD0"/>..D4, <see cref="JsJitFastB1"/>..B2)
+///         including guarded <c>Math.*</c> intrinsics and exact <c>MaxStackDepth</c> enforcement.</item>
 /// </list>
 /// </para>
 /// </summary>
@@ -51,6 +50,8 @@ internal static class OptimizingJitCompiler
     {
         int pCount = t.ParamCount;
         bool returnsBool = a.FastCallReturnsBool;
+        bool hasBools = a.FastCallHasBools;
+        var isBoolWeb = a.FastCallWebIsBool;
         var paramTypes = new Type[pCount + 3];
         paramTypes[0] = typeof(Vm);
         paramTypes[1] = typeof(JsClosure);
@@ -66,29 +67,32 @@ internal static class OptimizingJitCompiler
 
         var il = dm.GetILGenerator();
         var code = t.Code;
-        int regCount = t.RegisterCount;
+        int webCount = a.WebCount;
         int depthArgIdx = 2 + pCount;
 
-        // Every register gets a double local (reused registers like fib's r2/r3 work cleanly!)
-        var dblLocals = new LocalBuilder[regCount];
-        var boolLocals = returnsBool ? new LocalBuilder[regCount] : null;
-        for (int r = 0; r < regCount; r++)
+        var dblLocals = new LocalBuilder?[webCount];
+        var boolLocals = hasBools ? new LocalBuilder?[webCount] : null;
+        for (int w = 0; w < webCount; w++)
         {
-            dblLocals[r] = il.DeclareLocal(typeof(double));
-            if (returnsBool) boolLocals![r] = il.DeclareLocal(typeof(bool));
+            if (hasBools && isBoolWeb[w]) boolLocals![w] = il.DeclareLocal(typeof(bool));
+            else dblLocals[w] = il.DeclareLocal(typeof(double));
         }
         var locInt = il.DeclareLocal(typeof(int));
         var locJsVal = il.DeclareLocal(typeof(JsValue));
+        var locJsVal2 = il.DeclareLocal(typeof(JsValue));
+        var locJsObj = t.IcCount > 0 ? il.DeclareLocal(typeof(JsObject)) : null;
+        var locBuiltin = t.IcCount > 0 ? il.DeclareLocal(typeof(JsBuiltin)) : null;
         var locIc = t.IcCount > 0 ? il.DeclareLocal(typeof(IcEntry).MakeByRefType()) : null;
         var locValRef = t.IcCount > 0 ? il.DeclareLocal(typeof(JsValue).MakeByRefType()) : null;
 
         // ---- Entry depth & budget tick check (only needed if function loops or recurses!)
         if (a.FastCallSelfRecursive || a.LoopHeaders.Count > 0)
         {
-            // if (--depthRemaining <= 0) depthRemaining = vm.JitFastCallRenewDepth(MaxFastCallNativeDepth);
             if (a.FastCallSelfRecursive)
             {
+                // 1. Exact MaxStackDepth check: if (--depthRemaining <= 0) vm.JitThrowStackOverflow();
                 var lblDepthOk = il.DefineLabel();
+                var lblProbeDone = il.DefineLabel();
                 il.Emit(OpCodes.Ldarg, depthArgIdx);
                 il.Emit(OpCodes.Ldc_I4_1);
                 il.Emit(OpCodes.Sub);
@@ -97,86 +101,256 @@ internal static class OptimizingJitCompiler
                 il.Emit(OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Bgt_S, lblDepthOk);
                 il.Emit(OpCodes.Ldarg_0);
-                il.EmitInt(Vm.MaxFastCallNativeDepth);
-                il.Emit(OpCodes.Call, IlMeta.Vm_JitFastCallRenewDepth);
-                il.Emit(OpCodes.Starg, depthArgIdx);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowStackOverflow);
                 il.MarkLabel(lblDepthOk);
+
+                // 2. Periodic CLR stack guard every 32 recursive frames: if ((depthRemaining & 31) == 0) vm.JitFastCallProbeStack();
+                il.Emit(OpCodes.Ldarg, depthArgIdx);
+                il.EmitInt(31);
+                il.Emit(OpCodes.And);
+                il.Emit(OpCodes.Brtrue_S, lblProbeDone);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitFastCallProbeStack);
+                il.MarkLabel(lblProbeDone);
             }
-            // if (--vm._ticks <= 0) vm.Checkpoint();
-            var lblTickOk = il.DefineLabel();
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Ldfld, IlMeta.Vm_Ticks);
-            il.Emit(OpCodes.Ldc_I4_1);
-            il.Emit(OpCodes.Sub);
-            il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Stloc, locInt);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Ldloc, locInt);
-            il.Emit(OpCodes.Stfld, IlMeta.Vm_Ticks);
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Bgt_S, lblTickOk);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Call, IlMeta.Vm_Checkpoint);
-            il.MarkLabel(lblTickOk);
+            EmitFastTick(il, locInt);
         }
 
-        // Load parameters into their double locals
+        // Load parameters into their entry web double locals
         for (int p = 0; p < pCount; p++)
         {
+            int pw = a.ParamEntryWeb(p);
             il.Emit(OpCodes.Ldarg, 2 + p);
-            il.Emit(OpCodes.Stloc, dblLocals[p]!);
+            il.Emit(OpCodes.Stloc, dblLocals[pw]!);
         }
 
-        // Labels for every reachable instruction PC
         var labels = new Dictionary<int, Label>(code.Length / 3 + 4);
         for (int pc = 0; pc < code.Length; pc += OpInfo.Length(code, pc))
             if (a.Reachable.Contains(pc)) labels[pc] = il.DefineLabel();
 
-        // Track global-self register -> (name, icIdx)
         var globalSelfReg = new Dictionary<int, (string Name, int Ic)>();
-        var isBoolReg = new bool[regCount];
+        var mathPropNameByReg = new Dictionary<int, string>();
+        var jsValWebLocals = new Dictionary<int, LocalBuilder>();
+        LocalBuilder GetJsValWebLocal(int web) =>
+            jsValWebLocals.TryGetValue(web, out var loc) ? loc : (jsValWebLocals[web] = il.DeclareLocal(typeof(JsValue)));
+
+        int U(int pc, int reg) => a.UseWeb(pc, reg);
+        int D(int pc, int reg) => a.DefWeb(pc, reg);
+
+        void EmitFastLoadGlobalMath(int mathIcIdx, LocalBuilder dstLocal)
+        {
+            var lblMathCell = il.DefineLabel();
+            var lblMathSlow = il.DefineLabel();
+            var lblHaveMath = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
+            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_Ics);
+            il.EmitInt(mathIcIdx);
+            il.Emit(OpCodes.Ldelema, typeof(IcEntry));
+            il.Emit(OpCodes.Stloc, locIc!);
+
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+            il.EmitInt(IcKind.GlobalProp);
+            il.Emit(OpCodes.Bne_Un, lblMathCell);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, IlMeta.Vm_Realm);
+            il.Emit(OpCodes.Ldfld, IlMeta.Realm_GlobalVersion);
+            il.Emit(OpCodes.Bne_Un, lblMathSlow);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, IlMeta.Vm_Realm);
+            il.Emit(OpCodes.Ldfld, IlMeta.Realm_GlobalObject);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Dict);
+            il.Emit(OpCodes.Ldfld, IlMeta.PropertyMap_Values);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+            il.Emit(OpCodes.Ldelem, typeof(JsValue));
+            il.Emit(OpCodes.Stloc, dstLocal);
+            il.Emit(OpCodes.Ldloca, dstLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Beq, lblMathSlow);
+            il.Emit(OpCodes.Br, lblHaveMath);
+
+            il.MarkLabel(lblMathCell);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+            il.EmitInt(IcKind.GlobalCell);
+            il.Emit(OpCodes.Bne_Un, lblMathSlow);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+            il.Emit(OpCodes.Call, IlMeta.Unsafe_AsGlobalCell);
+            il.Emit(OpCodes.Ldfld, IlMeta.GlobalCell_Value);
+            il.Emit(OpCodes.Stloc, dstLocal);
+            il.Emit(OpCodes.Ldloca, dstLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Beq, lblMathSlow);
+            il.Emit(OpCodes.Br, lblHaveMath);
+
+            il.MarkLabel(lblMathSlow);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldstr, "Math");
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitGetGlobalSlow);
+            il.Emit(OpCodes.Stloc, dstLocal);
+
+            il.MarkLabel(lblHaveMath);
+        }
+
+        void EmitFastLoadPropFromLocal(LocalBuilder objLocal, int propConst, int propIcIdx, LocalBuilder dstLocal)
+        {
+            var lblPropSlow = il.DefineLabel();
+            var lblHaveFn = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
+            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_Ics);
+            il.EmitInt(propIcIdx);
+            il.Emit(OpCodes.Ldelema, typeof(IcEntry));
+            il.Emit(OpCodes.Stloc, locIc!);
+
+            il.Emit(OpCodes.Ldloca, objLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
+            il.Emit(OpCodes.Bne_Un, lblPropSlow);
+            il.Emit(OpCodes.Ldloca, objLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
+            il.Emit(OpCodes.Stloc, locJsObj!);
+            il.Emit(OpCodes.Ldloc, locJsObj!);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+            il.Emit(OpCodes.Bne_Un, lblPropSlow);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+            il.EmitInt(IcKind.OwnData);
+            il.Emit(OpCodes.Bne_Un, lblPropSlow);
+            il.Emit(OpCodes.Ldloc, locJsObj!);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+            il.Emit(OpCodes.Ldelem, typeof(JsValue));
+            il.Emit(OpCodes.Stloc, dstLocal);
+            il.Emit(OpCodes.Ldloca, dstLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Beq, lblPropSlow);
+            il.Emit(OpCodes.Br, lblHaveFn);
+
+            il.MarkLabel(lblPropSlow);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloca, objLocal);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
+            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_Constants);
+            il.EmitInt(propConst);
+            il.Emit(OpCodes.Ldelema, typeof(JsValue));
+            il.Emit(OpCodes.Ldloc, locIc!);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitGetPropSlow);
+            il.Emit(OpCodes.Stloc, dstLocal);
+
+            il.MarkLabel(lblHaveFn);
+        }
+
+        void EmitFastInvokeMathIntrinsic(int pc, int dstWeb, LocalBuilder fnLocal, LocalBuilder receiverLocal, string propName, int argStart, int argc)
+        {
+            var (id, method) = TryResolveMathIntrinsic(propName, argc)!.Value;
+            var lblFallback = il.DefineLabel();
+            var lblDone = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldloca, fnLocal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Isinst, typeof(JsBuiltin));
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locBuiltin!);
+            il.Emit(OpCodes.Brfalse, lblFallback);
+            il.Emit(OpCodes.Ldloc, locBuiltin!);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)id);
+            il.Emit(OpCodes.Bne_Un, lblFallback);
+
+            for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[U(pc, argStart + i)]!);
+            if (method != null) il.Emit(OpCodes.Call, method);
+            il.Emit(OpCodes.Stloc, dblLocals[dstWeb]!);
+            il.Emit(OpCodes.Br, lblDone);
+
+            il.MarkLabel(lblFallback);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, fnLocal);
+            il.Emit(OpCodes.Ldloc, receiverLocal);
+            for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[U(pc, argStart + i)]!);
+            il.Emit(OpCodes.Call, argc switch
+            {
+                1 => IlMeta.Vm_JitCallMethodFallbackD1,
+                2 => IlMeta.Vm_JitCallMethodFallbackD2,
+                3 => IlMeta.Vm_JitCallMethodFallbackD3,
+                _ => IlMeta.Vm_JitCallMethodFallbackD4,
+            });
+            il.Emit(OpCodes.Stloc, dblLocals[dstWeb]!);
+
+            il.MarkLabel(lblDone);
+        }
 
         for (int pc = 0; pc < code.Length;)
         {
             int len = OpInfo.Length(code, pc);
             if (!a.Reachable.Contains(pc)) { pc += len; continue; }
             il.MarkLabel(labels[pc]);
+            if (a.JumpTargets.Contains(pc))
+            {
+                globalSelfReg.Clear();
+                mathPropNameByReg.Clear();
+            }
             var op = (Op)code[pc];
 
             switch (op)
             {
                 case Op.Nop:
                     break;
+                case Op.LoadTrue:
+                    il.Emit(OpCodes.Ldc_I4_1);
+                    il.Emit(OpCodes.Stloc, boolLocals![D(pc, code[pc + 1])]!);
+                    break;
+                case Op.LoadFalse:
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Stloc, boolLocals![D(pc, code[pc + 1])]!);
+                    break;
                 case Op.LoadInt:
                     il.Emit(OpCodes.Ldc_R8, (double)code[pc + 2]);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.LoadConst:
                     il.Emit(OpCodes.Ldc_R8, t.Constants[code[pc + 2]].Num);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Mov:
-                    if (returnsBool && isBoolReg[code[pc + 2]])
+                {
+                    int sw = U(pc, code[pc + 2]), dw = D(pc, code[pc + 1]);
+                    if (hasBools && isBoolWeb[sw])
                     {
-                        il.Emit(OpCodes.Ldloc, boolLocals![code[pc + 2]]);
-                        il.Emit(OpCodes.Stloc, boolLocals[code[pc + 1]]);
-                        isBoolReg[code[pc + 1]] = true;
+                        il.Emit(OpCodes.Ldloc, boolLocals![sw]!);
+                        il.Emit(OpCodes.Stloc, boolLocals[dw]!);
                     }
                     else
                     {
-                        il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]);
-                        il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]);
-                        isBoolReg[code[pc + 1]] = false;
+                        il.Emit(OpCodes.Ldloc, dblLocals[sw]!);
+                        il.Emit(OpCodes.Stloc, dblLocals[dw]!);
                     }
                     break;
+                }
                 case Op.Lt:
                 case Op.Le:
                 case Op.Gt:
                 case Op.Ge:
                 case Op.StrictEq:
                 case Op.StrictNe:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     switch (op)
                     {
                         case Op.Lt: il.Emit(OpCodes.Clt); break;
@@ -186,85 +360,105 @@ internal static class OptimizingJitCompiler
                         case Op.StrictEq: il.Emit(OpCodes.Ceq); break;
                         case Op.StrictNe: il.Emit(OpCodes.Ceq); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); break;
                     }
-                    il.Emit(OpCodes.Stloc, boolLocals![code[pc + 1]]);
-                    isBoolReg[code[pc + 1]] = true;
+                    il.Emit(OpCodes.Stloc, boolLocals![D(pc, code[pc + 1])]!);
                     break;
+                case Op.Not:
+                {
+                    int sw = U(pc, code[pc + 2]), dw = D(pc, code[pc + 1]);
+                    if (hasBools && isBoolWeb[sw])
+                    {
+                        il.Emit(OpCodes.Ldloc, boolLocals![sw]!);
+                        il.Emit(OpCodes.Ldc_I4_0);
+                        il.Emit(OpCodes.Ceq);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldloc, dblLocals[sw]!);
+                        il.Emit(OpCodes.Call, IlMeta.Math_Abs);
+                        il.Emit(OpCodes.Ldc_R8, 0.0);
+                        il.Emit(OpCodes.Cgt);
+                        il.Emit(OpCodes.Ldc_I4_0);
+                        il.Emit(OpCodes.Ceq);
+                    }
+                    il.Emit(OpCodes.Stloc, boolLocals![dw]!);
+                    break;
+                }
                 case Op.Add:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Add);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Sub:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Sub);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Mul:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Mul);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Div:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Div);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Mod:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitMod);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Exp:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Call, IlMeta.MathBuiltins_Pow);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.AddI:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Ldc_R8, (double)code[pc + 3]);
                     il.Emit(OpCodes.Add);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.SubI:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Ldc_R8, (double)code[pc + 3]);
                     il.Emit(OpCodes.Sub);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Inc:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Ldc_R8, 1.0);
                     il.Emit(OpCodes.Add);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Dec:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Ldc_R8, 1.0);
                     il.Emit(OpCodes.Sub);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Neg:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Neg);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.Plus:
                 case Op.ToNumeric:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.BitNot:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Call, IlMeta.Operations_DoubleToInt32);
                     il.Emit(OpCodes.Not);
                     il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
                 case Op.BitAnd:
                 case Op.BitOr:
@@ -272,9 +466,9 @@ internal static class OptimizingJitCompiler
                 case Op.Shl:
                 case Op.Shr:
                 case Op.UShr:
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(OpCodes.Call, IlMeta.Operations_DoubleToInt32);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 3]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 3])]!);
                     il.Emit(OpCodes.Call, IlMeta.Operations_DoubleToInt32);
                     switch (op)
                     {
@@ -285,7 +479,7 @@ internal static class OptimizingJitCompiler
                         case Op.Shr: il.EmitInt(31); il.Emit(OpCodes.And); il.Emit(OpCodes.Shr); il.Emit(OpCodes.Conv_R8); break;
                         case Op.UShr: il.EmitInt(31); il.Emit(OpCodes.And); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Conv_R_Un); il.Emit(OpCodes.Conv_R8); break;
                     }
-                    il.Emit(OpCodes.Stloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[D(pc, code[pc + 1])]!);
                     break;
 
                 case Op.LtIJmpFalse:
@@ -299,7 +493,7 @@ internal static class OptimizingJitCompiler
                 {
                     int target = code[pc + 3];
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
                     il.Emit(OpCodes.Ldc_R8, (double)code[pc + 2]);
                     il.Emit(BaselineJitCompiler.BranchOpForFloatCompare(op), lblTake);
                     if (target <= pc)
@@ -325,8 +519,8 @@ internal static class OptimizingJitCompiler
                 {
                     int target = code[pc + 3];
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(BaselineJitCompiler.BranchOpForFloatCompare(op), lblTake);
                     if (target <= pc)
                     {
@@ -345,8 +539,8 @@ internal static class OptimizingJitCompiler
                 {
                     int target = code[pc + 3];
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]!);
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 2]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 2])]!);
                     il.Emit(op == Op.StrictEqJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
                     if (target <= pc)
                     {
@@ -365,9 +559,39 @@ internal static class OptimizingJitCompiler
                 {
                     int target = code[pc + 3];
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
                     il.Emit(OpCodes.Ldc_R8, t.Constants[code[pc + 2]].Num);
                     il.Emit(op == Op.StrictEqKJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
+                    if (target <= pc)
+                    {
+                        var lblNext = il.DefineLabel();
+                        il.Emit(OpCodes.Br_S, lblNext);
+                        il.MarkLabel(lblTake);
+                        EmitFastTick(il, locInt);
+                        il.Emit(OpCodes.Br, labels[target]);
+                        il.MarkLabel(lblNext);
+                    }
+                    break;
+                }
+
+                case Op.JmpTrue:
+                case Op.JmpFalse:
+                {
+                    int cw = U(pc, code[pc + 1]), target = code[pc + 2];
+                    bool jmpTrue = op == Op.JmpTrue;
+                    var lblTake = target <= pc ? il.DefineLabel() : labels[target];
+                    if (hasBools && isBoolWeb[cw])
+                    {
+                        il.Emit(OpCodes.Ldloc, boolLocals![cw]!);
+                        il.Emit(jmpTrue ? OpCodes.Brtrue : OpCodes.Brfalse, lblTake);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldloc, dblLocals[cw]!);
+                        il.Emit(OpCodes.Call, IlMeta.Math_Abs);
+                        il.Emit(OpCodes.Ldc_R8, 0.0);
+                        il.Emit(jmpTrue ? OpCodes.Bgt : OpCodes.Ble_Un, lblTake);
+                    }
                     if (target <= pc)
                     {
                         var lblNext = il.DefineLabel();
@@ -393,22 +617,44 @@ internal static class OptimizingJitCompiler
                     int n = code[pc + 2];
                     var swLabels = new Label[n];
                     for (int i = 0; i < n; i++) swLabels[i] = labels[code[pc + 3 + i]];
-                    il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]!);
+                    il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
                     il.Emit(OpCodes.Conv_I4);
                     il.Emit(OpCodes.Switch, swLabels);
                     break;
                 }
 
                 case Op.GetGlobal:
-                    // Remember which global IC slot holds self; verified at the Call site right below!
-                    globalSelfReg[code[pc + 1]] = (t.Constants[code[pc + 2]].AsStringUnchecked, code[pc + 3]);
+                {
+                    int dst = code[pc + 1];
+                    string gname = t.Constants[code[pc + 2]].AsStringUnchecked;
+                    if (!string.IsNullOrEmpty(t.Name) && gname == t.Name)
+                    {
+                        globalSelfReg[dst] = (gname, code[pc + 3]);
+                    }
+                    else
+                    {
+                        EmitFastLoadGlobalMath(code[pc + 3], GetJsValWebLocal(D(pc, dst)));
+                    }
                     break;
+                }
+
+                case Op.GetProp:
+                {
+                    int dst = code[pc + 1], objReg = code[pc + 2], propConst = code[pc + 3], propIcIdx = code[pc + 4];
+                    mathPropNameByReg[dst] = t.Constants[propConst].AsStringUnchecked;
+                    EmitFastLoadPropFromLocal(GetJsValWebLocal(U(pc, objReg)), propConst, propIcIdx, GetJsValWebLocal(D(pc, dst)));
+                    break;
+                }
 
                 case Op.Call:
                 {
-                    // Guarded direct self-recursion: verify global still points to `callee` (arg1)!
-                    // Deferred IC load keeps base-case leaf returns (e.g. n <= 1 in fib) zero-overhead!
-                    int dstReg = code[pc + 1], fnReg = code[pc + 2], argStart = code[pc + 4], argc = code[pc + 5];
+                    int dstWeb = D(pc, code[pc + 1]), fnReg = code[pc + 2], thisReg = code[pc + 3], argStart = code[pc + 4], argc = code[pc + 5];
+                    if (thisReg >= 0)
+                    {
+                        // Guarded Math.<prop>(...) via GetProp + Call!
+                        EmitFastInvokeMathIntrinsic(pc, dstWeb, GetJsValWebLocal(U(pc, fnReg)), GetJsValWebLocal(U(pc, thisReg)), mathPropNameByReg[fnReg], argStart, argc);
+                        break;
+                    }
                     var (gname, icIdx) = globalSelfReg[fnReg];
                     var lblCheckCell = il.DefineLabel();
                     var lblSlowLookup = il.DefineLabel();
@@ -416,7 +662,6 @@ internal static class OptimizingJitCompiler
                     var lblFallbackCall = il.DefineLabel();
                     var lblDone = il.DefineLabel();
 
-                    // ref IcEntry ic = ref callee.Feedback.Ics[icIdx];
                     il.Emit(OpCodes.Ldarg_1);
                     il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
                     il.Emit(OpCodes.Ldfld, IlMeta.Feedback_Ics);
@@ -424,7 +669,6 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldelema, typeof(IcEntry));
                     il.Emit(OpCodes.Stloc, locIc!);
 
-                    // Fast global IC check: GlobalProp && Epoch == GlobalVersion
                     il.Emit(OpCodes.Ldloc, locIc!);
                     il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
                     il.EmitInt(IcKind.GlobalProp);
@@ -453,7 +697,6 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Stloc, locJsVal);
                     il.Emit(OpCodes.Br, lblFallbackCall);
 
-                    // GlobalCell check
                     il.MarkLabel(lblCheckCell);
                     il.Emit(OpCodes.Ldloc, locIc!);
                     il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
@@ -484,50 +727,64 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldarg_1);
                     il.Emit(OpCodes.Bne_Un, lblFallbackCall);
 
-                    // DIRECT NATIVE SELF-RECURSIVE CALL (IL `call` to dm itself -> x64 `call rel32`!)
                     il.MarkLabel(lblDirectSelf);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldarg_1);
-                    for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[argStart + i]!);
+                    for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[U(pc, argStart + i)]!);
                     il.Emit(OpCodes.Ldarg, depthArgIdx);
                     il.Emit(OpCodes.Call, dm);
-                    il.Emit(OpCodes.Stloc, dblLocals[dstReg]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[dstWeb]!);
                     il.Emit(OpCodes.Br, lblDone);
 
-                    // Monkey-patched global fallback!
                     il.MarkLabel(lblFallbackCall);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldloc, locJsVal);
-                    for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[argStart + i]!);
+                    for (int i = 0; i < argc; i++) il.Emit(OpCodes.Ldloc, dblLocals[U(pc, argStart + i)]!);
                     il.Emit(OpCodes.Call, argc switch
                     {
                         0 => IlMeta.Vm_JitCallFallbackD0,
                         1 => IlMeta.Vm_JitCallFallbackD1,
                         2 => IlMeta.Vm_JitCallFallbackD2,
-                        _ => IlMeta.Vm_JitCallFallbackD3,
+                        3 => IlMeta.Vm_JitCallFallbackD3,
+                        _ => IlMeta.Vm_JitCallFallbackD4,
                     });
-                    il.Emit(OpCodes.Stloc, dblLocals[dstReg]!);
+                    il.Emit(OpCodes.Stloc, dblLocals[dstWeb]!);
 
                     il.MarkLabel(lblDone);
                     break;
                 }
 
+                case Op.CallMethod:
+                {
+                    int dstWeb = D(pc, code[pc + 1]), objReg = code[pc + 2], propConst = code[pc + 3], propIcIdx = code[pc + 4], argStart = code[pc + 5], argc = code[pc + 6];
+                    var mathLocal = GetJsValWebLocal(U(pc, objReg));
+                    EmitFastLoadPropFromLocal(mathLocal, propConst, propIcIdx, locJsVal2);
+                    EmitFastInvokeMathIntrinsic(pc, dstWeb, locJsVal2, mathLocal, t.Constants[propConst].AsStringUnchecked, argStart, argc);
+                    break;
+                }
+
                 case Op.Ret:
-                    if (returnsBool) il.Emit(OpCodes.Ldloc, boolLocals![code[pc + 1]]);
-                    else il.Emit(OpCodes.Ldloc, dblLocals[code[pc + 1]]);
+                    if (returnsBool) il.Emit(OpCodes.Ldloc, boolLocals![U(pc, code[pc + 1])]!);
+                    else il.Emit(OpCodes.Ldloc, dblLocals[U(pc, code[pc + 1])]!);
                     il.Emit(OpCodes.Ret);
                     break;
             }
             pc += len;
         }
 
-        if (returnsBool) return dm.CreateDelegate<JsJitFastB1>();
+        if (returnsBool)
+        {
+            return pCount == 1
+                ? dm.CreateDelegate<JsJitFastB1>()
+                : dm.CreateDelegate<JsJitFastB2>();
+        }
         return pCount switch
         {
             0 => dm.CreateDelegate<JsJitFastD0>(),
             1 => dm.CreateDelegate<JsJitFastD1>(),
             2 => dm.CreateDelegate<JsJitFastD2>(),
-            _ => dm.CreateDelegate<JsJitFastD3>(),
+            3 => dm.CreateDelegate<JsJitFastD3>(),
+            _ => dm.CreateDelegate<JsJitFastD4>(),
         };
     }
 
@@ -551,14 +808,13 @@ internal static class OptimizingJitCompiler
     }
 
     // =========================================================================
-    // 2. Tier 2 Register-Promoted Optimizing JIT Compiler
+    // 2. Tier 2 Web-Promoted Optimizing JIT Compiler
     // =========================================================================
 
     private static JsJitEntry CompileTier2(FunctionTemplate t, BytecodeAnalysis a, JsJitOptions options, Delegate? fastCall)
     {
-        // If we have a pure numeric/boolean FastCall entry and no OSR loop headers, wrap it directly!
         if (fastCall != null && (a.FastCallSelfRecursive || a.LoopHeaders.Count == 0))
-            return CompileFastCallEntryWrapper(t, fastCall);
+            return CompileFastCallEntryWrapper(t, a, fastCall);
 
         var dm = new DynamicMethod(
             name: "Jaunt_T2_" + (string.IsNullOrEmpty(t.Name) ? "anon" : t.Name),
@@ -570,10 +826,13 @@ internal static class OptimizingJitCompiler
         var il = dm.GetILGenerator();
         var code = t.Code;
         int regCount = t.RegisterCount;
+        int webCount = a.WebCount;
         bool isStrict = t.IsStrict;
-        var kinds = a.RegKinds;
+        bool hasHandlers = t.Handlers.Length > 0;
+        var kinds = a.WebKinds;
+        var origRegs = a.WebOrigReg;
 
-        // ---- Locals (typed locals eliminate Castclass storms on hot property/array/IC paths!)
+        // ---- Locals
         var locR0 = il.DeclareLocal(typeof(JsValue).MakeByRefType());
         var locIcs = t.IcCount > 0 ? il.DeclareLocal(typeof(IcEntry[])) : null;
         var locIc = t.IcCount > 0 ? il.DeclareLocal(typeof(IcEntry).MakeByRefType()) : null;
@@ -583,6 +842,7 @@ internal static class OptimizingJitCompiler
         var locLong = il.DeclareLocal(typeof(long));
         var locDbl = il.DeclareLocal(typeof(double));
         var locDbl2 = il.DeclareLocal(typeof(double));
+        var locBool = il.DeclareLocal(typeof(bool));
         var locObj = il.DeclareLocal(typeof(object));
         var locJsObj = il.DeclareLocal(typeof(JsObject));
         var locJsArr = il.DeclareLocal(typeof(JsArray));
@@ -590,29 +850,88 @@ internal static class OptimizingJitCompiler
         var locClosure = il.DeclareLocal(typeof(JsClosure));
         var locBuiltin = il.DeclareLocal(typeof(JsBuiltin));
         var locJsVal = il.DeclareLocal(typeof(JsValue));
+        var locJsVal2 = il.DeclareLocal(typeof(JsValue));
         var locEnv = il.DeclareLocal(typeof(Env));
         var locDeoptPc = il.DeclareLocal(typeof(int));
-        var locDeoptReg = il.DeclareLocal(typeof(int));
+        var locRet = hasHandlers ? il.DeclareLocal(typeof(JsValue)) : null;
+        var locMySp = hasHandlers ? il.DeclareLocal(typeof(int)) : null;
+        var locHandlerPc = hasHandlers ? il.DeclareLocal(typeof(int)) : null;
+        var fastCallLocals = new Dictionary<Type, LocalBuilder>();
 
-        // Promoted unboxed CLR locals: Int32 -> int, Double -> double!
-        var unboxed = new LocalBuilder?[regCount];
-        var promotedRegs = new List<int>();
-        for (int r = 0; r < regCount; r++)
+        // Promoted unboxed CLR locals per Web: Int32 -> int, Double -> double!
+        var unboxed = new LocalBuilder?[webCount];
+        for (int w = 0; w < webCount; w++)
         {
-            if (kinds[r] == RegKind.Int32) { unboxed[r] = il.DeclareLocal(typeof(int)); promotedRegs.Add(r); }
-            else if (kinds[r] == RegKind.Double) { unboxed[r] = il.DeclareLocal(typeof(double)); promotedRegs.Add(r); }
+            if (kinds[w] == RegKind.Int32) unboxed[w] = il.DeclareLocal(typeof(int));
+            else if (kinds[w] == RegKind.Double) unboxed[w] = il.DeclareLocal(typeof(double));
         }
 
-        // Labels for every instruction PC
+        // Labels for reachable instruction PCs
         var labels = new Dictionary<int, Label>(code.Length / 3 + 4);
         for (int pc = 0; pc < code.Length; pc += OpInfo.Length(code, pc))
-            labels[pc] = il.DefineLabel();
+        {
+            if (a.Reachable.Contains(pc))
+                labels[pc] = il.DefineLabel();
+        }
 
-        var lblDeopt = il.DefineLabel();
-        var lblDeoptWithVal = il.DefineLabel();
+        var handlerTargets = hasHandlers ? new SortedSet<int>() : null;
+        if (hasHandlers)
+        {
+            foreach (var h in t.Handlers)
+                if (labels.ContainsKey(h.Target))
+                    handlerTargets!.Add(h.Target);
+        }
+
+        var lblDeoptCommon = il.DefineLabel();
         var lblDeoptNoSpill = il.DefineLabel();
+        var lblResumeNoDeopt = il.DefineLabel();
+        var lblTryTop = hasHandlers ? il.DefineLabel() : default;
+        var lblLocalUnwind = hasHandlers ? il.DefineLabel() : default;
+        var lblAfterCatch = hasHandlers ? il.DefineLabel() : default;
+        var lblExitReturn = hasHandlers ? il.DefineLabel() : default;
+        var lblDeoptOutsideTry = hasHandlers ? il.DefineLabel() : default;
+        var lblResumeOutsideTry = hasHandlers ? il.DefineLabel() : default;
 
-        // ---- Prologue: r0, ics, k
+        // Cold per-PC live-only deopt stub registries (emitted out-of-line at end of method)
+        var deoptStubs = new Dictionary<int, Label>();
+        var deoptWithValStubs = new Dictionary<(int NextPc, int DstWeb, int DstReg), Label>();
+        var customDeoptStubs = new List<(Label Stub, int NextPc, HashSet<int> SkipWebs)>();
+
+        Label GetDeoptStub(int deoptPc)
+        {
+            if (!deoptStubs.TryGetValue(deoptPc, out var lbl))
+            {
+                lbl = il.DefineLabel();
+                deoptStubs[deoptPc] = lbl;
+            }
+            return lbl;
+        }
+
+        Label GetDeoptWithValStub(int nextPc, int dstWeb, int dstReg)
+        {
+            var key = (nextPc, dstWeb, dstReg);
+            if (!deoptWithValStubs.TryGetValue(key, out var lbl))
+            {
+                lbl = il.DefineLabel();
+                deoptWithValStubs[key] = lbl;
+            }
+            return lbl;
+        }
+
+        void EmitReturnFromStack()
+        {
+            if (hasHandlers)
+            {
+                il.Emit(OpCodes.Stloc, locRet!);
+                il.Emit(OpCodes.Leave, lblExitReturn);
+            }
+            else
+            {
+                il.Emit(OpCodes.Ret);
+            }
+        }
+
+        // ---- Prologue: r0, ics, k, mySp, handlerPc
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldfld, IlMeta.Frame_Regs);
         il.Emit(OpCodes.Call, IlMeta.MemoryMarshal_GetJsValueArrayRef);
@@ -635,162 +954,179 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Ldfld, IlMeta.Feedback_Constants);
             il.Emit(OpCodes.Stloc, locK);
         }
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, IlMeta.Vm_Sp);
+            il.Emit(OpCodes.Stloc, locMySp!);
+            il.EmitInt(-1);
+            il.Emit(OpCodes.Stloc, locHandlerPc!);
 
-        // ---- OSR entry check (f.Pc != 0): per-loop-header live-only unboxing eliminates false dead-register deopts!
-        if (a.LoopHeaders.Count > 0)
+            il.MarkLabel(lblTryTop);
+            il.BeginExceptionBlock();
+
+            if (handlerTargets!.Count > 0)
+            {
+                var lblNotHandlerResume = il.DefineLabel();
+                il.Emit(OpCodes.Ldloc, locHandlerPc!);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Blt, lblNotHandlerResume);
+                il.Emit(OpCodes.Ldloc, locHandlerPc!);
+                il.Emit(OpCodes.Stloc, locInt);
+                il.EmitInt(-1);
+                il.Emit(OpCodes.Stloc, locHandlerPc!);
+                foreach (int ht in handlerTargets)
+                {
+                    il.Emit(OpCodes.Ldloc, locInt);
+                    il.EmitInt(ht);
+                    il.Emit(OpCodes.Beq, labels[ht]);
+                }
+                il.Emit(OpCodes.Br, lblResumeNoDeopt);
+                il.MarkLabel(lblNotHandlerResume);
+            }
+        }
+
+        // ---- OSR entry check (f.Pc != 0): live-only web unboxing per loop header!
         {
             var lblNormalEntry = il.DefineLabel();
             il.Emit(OpCodes.Ldarg_1);
             il.Emit(OpCodes.Ldfld, IlMeta.Frame_Pc);
             il.Emit(OpCodes.Brfalse, lblNormalEntry);
 
-            var osrLabels = new Dictionary<int, Label>(a.LoopHeaders.Count);
-            il.Emit(OpCodes.Ldarg_1);
-            il.Emit(OpCodes.Ldfld, IlMeta.Frame_Pc);
-            il.Emit(OpCodes.Stloc, locInt);
-            foreach (int lh in a.LoopHeaders)
+            if (a.LoopHeaders.Count > 0)
             {
-                var lOsr = il.DefineLabel();
-                osrLabels[lh] = lOsr;
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.EmitInt(lh);
-                il.Emit(OpCodes.Beq, lOsr);
-            }
-            il.Emit(OpCodes.Br, lblDeoptNoSpill);
-
-            foreach (int lh in a.LoopHeaders)
-            {
-                il.MarkLabel(osrLabels[lh]);
-                // Only unbox promoted registers that are actually live at this loop header!
-                foreach (int r in promotedRegs)
+                var osrLabels = new Dictionary<int, Label>(a.LoopHeaders.Count);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldfld, IlMeta.Frame_Pc);
+                il.Emit(OpCodes.Stloc, locInt);
+                foreach (int lh in a.LoopHeaders)
                 {
-                    if (!a.IsLiveAtLoopHeader(lh, r)) continue;
-                    if (kinds[r] == RegKind.Int32)
-                        EmitUnboxInt32Guard(il, locR0, r, unboxed[r]!, locDbl, locInt, lblDeoptNoSpill);
-                    else
-                        EmitUnboxDoubleGuard(il, locR0, r, unboxed[r]!, lblDeoptNoSpill);
+                    if (!labels.ContainsKey(lh)) continue;
+                    var lOsr = il.DefineLabel();
+                    osrLabels[lh] = lOsr;
+                    il.Emit(OpCodes.Ldloc, locInt);
+                    il.EmitInt(lh);
+                    il.Emit(OpCodes.Beq, lOsr);
                 }
-                il.Emit(OpCodes.Br, labels[lh]);
+                il.Emit(OpCodes.Br, lblResumeNoDeopt);
+
+                foreach (var (lh, lOsr) in osrLabels)
+                {
+                    il.MarkLabel(lOsr);
+                    foreach (int w in a.GetLivePromotedWebs(lh))
+                    {
+                        int r = origRegs[w];
+                        if (kinds[w] == RegKind.Int32)
+                            EmitUnboxInt32Guard(il, locR0, r, unboxed[w]!, locDbl, locInt, lblDeoptNoSpill);
+                        else
+                            EmitUnboxDoubleGuard(il, locR0, r, unboxed[w]!, lblDeoptNoSpill);
+                    }
+                    il.Emit(OpCodes.Br, labels[lh]);
+                }
+            }
+            else
+            {
+                il.Emit(OpCodes.Br, lblResumeNoDeopt);
             }
 
             il.MarkLabel(lblNormalEntry);
         }
 
-        // ---- Normal entry (f.Pc == 0): unbox promoted parameters from r0[0..ParamCount)
+        // ---- Normal entry (f.Pc == 0): unbox promoted parameter webs from r0[0..ParamCount)
         for (int p = 0; p < t.ParamCount; p++)
         {
-            if (kinds[p] == RegKind.Int32)
-                EmitUnboxInt32Guard(il, locR0, p, unboxed[p]!, locDbl, locInt, lblDeoptNoSpill);
-            else if (kinds[p] == RegKind.Double)
-                EmitUnboxDoubleGuard(il, locR0, p, unboxed[p]!, lblDeoptNoSpill);
+            int pw = a.ParamEntryWeb(p);
+            if (kinds[pw] == RegKind.Int32)
+                EmitUnboxInt32Guard(il, locR0, p, unboxed[pw]!, locDbl, locInt, lblDeoptNoSpill);
+            else if (kinds[pw] == RegKind.Double)
+                EmitUnboxDoubleGuard(il, locR0, p, unboxed[pw]!, lblDeoptNoSpill);
         }
 
-        // ---- Helper lambdas for emitting reads/writes of any register kind (with entry-block constant propagation!)
-        bool IsInt32At(int atPc, int reg, out int constVal, out bool isConst)
+        // ---- Helper lambdas operating on Web IDs
+        int U(int pc, int reg) => a.UseWeb(pc, reg);
+        int D(int pc, int reg) => a.DefWeb(pc, reg);
+
+        bool IsInt32Web(int web, out int constVal, out bool isConst)
         {
-            if (a.TryGetConstInt32At(atPc, reg, out constVal)) { isConst = true; return true; }
-            if (kinds[reg] == RegKind.Int32) { constVal = 0; isConst = false; return true; }
+            if (a.TryGetConstInt32Web(web, out constVal)) { isConst = true; return true; }
+            if (kinds[web] == RegKind.Int32) { constVal = 0; isConst = false; return true; }
             constVal = 0; isConst = false; return false;
         }
 
-        bool IsNumericAt(int atPc, int reg) =>
-            kinds[reg] <= RegKind.Double || a.TryGetConstInt32At(atPc, reg, out _) || a.TryGetConstDoubleAt(atPc, reg, out _);
+        bool IsNumericWeb(int web) =>
+            kinds[web] <= RegKind.Double || a.TryGetConstInt32Web(web, out _) || a.TryGetConstDoubleWeb(web, out _);
 
-        void EmitLoadAsDouble(int reg)
+        void EmitLoadWebAsDouble(int web)
         {
-            if (kinds[reg] == RegKind.Double) il.Emit(OpCodes.Ldloc, unboxed[reg]!);
-            else if (kinds[reg] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[reg]!); il.Emit(OpCodes.Conv_R8); }
-            else { il.EmitRegAddr(locR0, reg); il.EmitLoadNumberFromAddr(); }
+            if (a.TryGetConstDoubleWeb(web, out double dv)) il.Emit(OpCodes.Ldc_R8, dv);
+            else if (a.TryGetConstInt32Web(web, out int cv)) il.Emit(OpCodes.Ldc_R8, (double)cv);
+            else if (kinds[web] == RegKind.Double) il.Emit(OpCodes.Ldloc, unboxed[web]!);
+            else if (kinds[web] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[web]!); il.Emit(OpCodes.Conv_R8); }
+            else { il.EmitRegAddr(locR0, origRegs[web]); il.EmitLoadNumberFromAddr(); }
         }
 
-        void EmitLoadAsDoubleAt(int atPc, int reg)
+        void EmitLoadWebAsInt32(int web)
         {
-            if (a.TryGetConstDoubleAt(atPc, reg, out double dv)) il.Emit(OpCodes.Ldc_R8, dv);
-            else if (a.TryGetConstInt32At(atPc, reg, out int cv)) il.Emit(OpCodes.Ldc_R8, (double)cv);
-            else EmitLoadAsDouble(reg);
+            if (a.TryGetConstInt32Web(web, out int cv)) il.EmitInt(cv);
+            else if (kinds[web] == RegKind.Int32) il.Emit(OpCodes.Ldloc, unboxed[web]!);
+            else if (kinds[web] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[web]!); il.Emit(OpCodes.Call, IlMeta.Operations_DoubleToInt32); }
+            else { il.EmitRegAddr(locR0, origRegs[web]); il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits); il.Emit(OpCodes.Call, IlMeta.Operations_NumberBitsToInt32); }
         }
 
-        void EmitLoadAsInt32(int reg)
+        void MaterializeWebToMemory(int web)
         {
-            if (kinds[reg] == RegKind.Int32) il.Emit(OpCodes.Ldloc, unboxed[reg]!);
-            else if (kinds[reg] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[reg]!); il.Emit(OpCodes.Call, IlMeta.Operations_DoubleToInt32); }
-            else { il.EmitRegAddr(locR0, reg); il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits); il.Emit(OpCodes.Call, IlMeta.Operations_NumberBitsToInt32); }
-        }
-
-        void EmitLoadAsInt32At(int atPc, int reg)
-        {
-            if (a.TryGetConstInt32At(atPc, reg, out int cv)) il.EmitInt(cv);
-            else EmitLoadAsInt32(reg);
-        }
-
-        void EmitDeoptAt(int deoptPc)
-        {
-            il.EmitInt(deoptPc);
-            il.Emit(OpCodes.Stloc, locDeoptPc);
-            il.Emit(OpCodes.Br, lblDeopt);
-        }
-
-        void EmitDeoptWithVal(int nextPc, int dstReg)
-        {
-            il.EmitInt(nextPc);
-            il.Emit(OpCodes.Stloc, locDeoptPc);
-            il.EmitInt(dstReg);
-            il.Emit(OpCodes.Stloc, locDeoptReg);
-            il.Emit(OpCodes.Br, lblDeoptWithVal);
+            if ((uint)web >= (uint)webCount) return;
+            int reg = origRegs[web];
+            if (kinds[web] == RegKind.Int32)
+            {
+                il.EmitRegAddr(locR0, reg);
+                il.Emit(OpCodes.Ldloc, unboxed[web]!);
+                il.Emit(OpCodes.Conv_R8);
+                il.EmitStoreNumberToAddr();
+            }
+            else if (kinds[web] == RegKind.Double)
+            {
+                il.EmitRegAddr(locR0, reg);
+                il.Emit(OpCodes.Ldloc, unboxed[web]!);
+                il.EmitStoreNumberToAddr();
+            }
         }
 
         bool IsImmediateRetOf(int pc, int len, int dstReg)
         {
             int nextPc = pc + len;
-            return nextPc < code.Length && !a.JumpTargets.Contains(nextPc)
+            return nextPc < code.Length && a.Reachable.Contains(nextPc) && !a.JumpTargets.Contains(nextPc)
                 && (Op)code[nextPc] == Op.Ret && code[nextPc + 1] == dstReg;
         }
 
-        void MaterializeRegToMemory(int reg)
-        {
-            if (kinds[reg] == RegKind.Int32)
-            {
-                il.EmitRegAddr(locR0, reg);
-                il.Emit(OpCodes.Ldloc, unboxed[reg]!);
-                il.Emit(OpCodes.Conv_R8);
-                il.EmitStoreNumberToAddr();
-            }
-            else if (kinds[reg] == RegKind.Double)
-            {
-                il.EmitRegAddr(locR0, reg);
-                il.Emit(OpCodes.Ldloc, unboxed[reg]!);
-                il.EmitStoreNumberToAddr();
-            }
-        }
-
-        void EmitStoreBoxedResultIntoDst(int pc, int dstReg, LocalBuilder srcValLocal)
+        void EmitStoreBoxedResultIntoDst(int pc, int dstWeb, int dstReg, LocalBuilder srcValLocal)
         {
             int len = OpInfo.Length(code, pc);
             if (IsImmediateRetOf(pc, len, dstReg))
             {
                 il.Emit(OpCodes.Ldloc, srcValLocal);
-                il.Emit(OpCodes.Ret);
+                EmitReturnFromStack();
                 return;
             }
-            if (kinds[dstReg] == RegKind.Boxed)
+            if (kinds[dstWeb] == RegKind.Boxed)
             {
                 il.EmitRegAddr(locR0, dstReg);
                 il.Emit(OpCodes.Ldloca, srcValLocal);
                 il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
             }
-            else if (kinds[dstReg] == RegKind.Double)
+            else if (kinds[dstWeb] == RegKind.Double)
             {
                 var lblOk = il.DefineLabel();
                 il.Emit(OpCodes.Ldloca, srcValLocal);
                 il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
                 il.Emit(OpCodes.Ldc_I8, 15L);
-                il.Emit(OpCodes.Bgt_Un, lblOk);
+                il.Emit(OpCodes.Bgt_Un_S, lblOk);
                 if (!ReferenceEquals(srcValLocal, locJsVal)) { il.Emit(OpCodes.Ldloc, srcValLocal); il.Emit(OpCodes.Stloc, locJsVal); }
-                EmitDeoptWithVal(pc + len, dstReg);
+                il.Emit(OpCodes.Br, GetDeoptWithValStub(pc + len, dstWeb, dstReg));
                 il.MarkLabel(lblOk);
                 il.Emit(OpCodes.Ldloca, srcValLocal);
                 il.EmitLoadNumberFromAddr();
-                il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
+                il.Emit(OpCodes.Stloc, unboxed[dstWeb]!);
             }
             else // Int32
             {
@@ -799,7 +1135,7 @@ internal static class OptimizingJitCompiler
                 il.Emit(OpCodes.Ldloca, srcValLocal);
                 il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
                 il.Emit(OpCodes.Ldc_I8, 15L);
-                il.Emit(OpCodes.Ble_Un, lblFail);
+                il.Emit(OpCodes.Ble_Un_S, lblFail);
                 il.Emit(OpCodes.Ldloca, srcValLocal);
                 il.EmitLoadNumberFromAddr();
                 il.Emit(OpCodes.Dup);
@@ -809,7 +1145,7 @@ internal static class OptimizingJitCompiler
                 il.Emit(OpCodes.Stloc, locInt);
                 il.Emit(OpCodes.Conv_R8);
                 il.Emit(OpCodes.Ldloc, locDbl);
-                il.Emit(OpCodes.Bne_Un, lblFail);
+                il.Emit(OpCodes.Bne_Un_S, lblFail);
                 il.Emit(OpCodes.Ldloc, locInt);
                 il.Emit(OpCodes.Brtrue_S, lblOk);
                 il.Emit(OpCodes.Ldloc, locDbl);
@@ -817,26 +1153,45 @@ internal static class OptimizingJitCompiler
                 il.Emit(OpCodes.Brfalse_S, lblOk);
                 il.MarkLabel(lblFail);
                 if (!ReferenceEquals(srcValLocal, locJsVal)) { il.Emit(OpCodes.Ldloc, srcValLocal); il.Emit(OpCodes.Stloc, locJsVal); }
-                EmitDeoptWithVal(pc + len, dstReg);
+                il.Emit(OpCodes.Br, GetDeoptWithValStub(pc + len, dstWeb, dstReg));
                 il.MarkLabel(lblOk);
                 il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
+                il.Emit(OpCodes.Stloc, unboxed[dstWeb]!);
             }
         }
 
-        // Track known property name loaded into a register via GetProp within the same basic block
-        // so `GetProp fnReg, objReg, k(min/sqrt/charCodeAt/push)` + `Call dst, fnReg, objReg, ...` inlines intrinsics!
+        void EmitStoreDoubleIntoDst(int pc, int dstWeb, int dstReg)
+        {
+            if (kinds[dstWeb] == RegKind.Double)
+            {
+                il.Emit(OpCodes.Stloc, unboxed[dstWeb]!);
+            }
+            else if (kinds[dstWeb] == RegKind.Boxed)
+            {
+                il.Emit(OpCodes.Stloc, locDbl);
+                il.EmitRegAddr(locR0, dstReg);
+                il.Emit(OpCodes.Ldloc, locDbl);
+                il.EmitStoreNumberToAddr();
+            }
+            else // Int32
+            {
+                il.Emit(OpCodes.Newobj, IlMeta.JsValue_CtorDouble);
+                il.Emit(OpCodes.Stloc, locJsVal);
+                EmitStoreBoxedResultIntoDst(pc, dstWeb, dstReg, locJsVal);
+            }
+        }
+
         var regKnownPropName = new string?[regCount];
 
         // ---- Main instruction emission loop
         for (int pc = 0; pc < code.Length;)
         {
+            int len = OpInfo.Length(code, pc);
+            if (!a.Reachable.Contains(pc)) { pc += len; continue; }
             il.MarkLabel(labels[pc]);
             if (a.JumpTargets.Contains(pc)) Array.Clear(regKnownPropName);
             var op = (Op)code[pc];
-            int len = OpInfo.Length(code, pc);
 
-            // Invalidate tracked prop name for any register written by this instruction (GetProp re-sets it below)
             if (op != Op.GetProp)
             {
                 if (op == Op.SetElemK) { int d = code[pc + 1]; if ((uint)d < (uint)regCount) regKnownPropName[d] = null; }
@@ -859,55 +1214,64 @@ internal static class OptimizingJitCompiler
 
                 case Op.LoadInt:
                 {
-                    int dst = code[pc + 1], imm = code[pc + 2];
-                    if (kinds[dst] == RegKind.Int32) { il.EmitInt(imm); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
-                    else if (kinds[dst] == RegKind.Double) { il.Emit(OpCodes.Ldc_R8, (double)imm); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
-                    else { il.EmitRegAddr(locR0, dst); il.Emit(OpCodes.Ldc_R8, (double)imm); il.EmitStoreNumberToAddr(); }
+                    int dstReg = code[pc + 1], imm = code[pc + 2];
+                    int dw = D(pc, dstReg);
+                    if (kinds[dw] == RegKind.Int32) { il.EmitInt(imm); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
+                    else if (kinds[dw] == RegKind.Double) { il.Emit(OpCodes.Ldc_R8, (double)imm); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
+                    else { il.EmitRegAddr(locR0, dstReg); il.Emit(OpCodes.Ldc_R8, (double)imm); il.EmitStoreNumberToAddr(); }
                     break;
                 }
 
                 case Op.LoadConst:
                 {
-                    int dst = code[pc + 1], kIdx = code[pc + 2];
-                    if (kinds[dst] == RegKind.Int32) { il.EmitInt((int)t.Constants[kIdx].Num); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
-                    else if (kinds[dst] == RegKind.Double) { il.Emit(OpCodes.Ldc_R8, t.Constants[kIdx].Num); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
-                    else { il.EmitRegAddr(locR0, dst); il.EmitConstAddr(locK!, kIdx); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+                    int dstReg = code[pc + 1], kIdx = code[pc + 2];
+                    int dw = D(pc, dstReg);
+                    if (kinds[dw] == RegKind.Int32) { il.EmitInt((int)t.Constants[kIdx].Num); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
+                    else if (kinds[dw] == RegKind.Double) { il.Emit(OpCodes.Ldc_R8, t.Constants[kIdx].Num); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
+                    else { il.EmitRegAddr(locR0, dstReg); il.EmitConstAddr(locK!, kIdx); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
                     break;
                 }
 
                 case Op.Mov:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    var kd = kinds[dst];
-                    if (kd == RegKind.Int32 && IsInt32At(pc, src, out int cv, out bool isConst))
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
+                    var kd = kinds[dw];
+                    if (kd == RegKind.Int32 && IsInt32Web(sw, out int cv, out bool isConst))
                     {
-                        if (isConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[src]!);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        if (isConst) il.EmitInt(cv);
+                        else if (dw != sw) il.Emit(OpCodes.Ldloc, unboxed[sw]!);
+                        if (isConst || dw != sw) il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
-                    else if (kd == RegKind.Double && IsNumericAt(pc, src))
+                    else if (kd == RegKind.Double && IsNumericWeb(sw))
                     {
-                        EmitLoadAsDoubleAt(pc, src);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        if (dw != sw)
+                        {
+                            EmitLoadWebAsDouble(sw);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                        }
                     }
-                    else if (kd == RegKind.Boxed && IsNumericAt(pc, src))
+                    else if (kd == RegKind.Boxed && IsNumericWeb(sw))
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        EmitLoadAsDoubleAt(pc, src);
+                        il.EmitRegAddr(locR0, dstReg);
+                        EmitLoadWebAsDouble(sw);
                         il.EmitStoreNumberToAddr();
                     }
-                    else if (kd == RegKind.Boxed && kinds[src] == RegKind.Boxed)
+                    else if (kd == RegKind.Boxed && kinds[sw] == RegKind.Boxed)
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        il.EmitRegAddr(locR0, src);
-                        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                        if (dstReg != srcReg)
+                        {
+                            il.EmitRegAddr(locR0, dstReg);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                        }
                     }
                     else
                     {
-                        // Boxed -> unboxed (guard)
-                        il.EmitRegAddr(locR0, src);
+                        il.EmitRegAddr(locR0, srcReg);
                         il.Emit(OpCodes.Ldobj, typeof(JsValue));
                         il.Emit(OpCodes.Stloc, locJsVal);
-                        EmitStoreBoxedResultIntoDst(pc, dst, locJsVal);
+                        EmitStoreBoxedResultIntoDst(pc, dw, dstReg, locJsVal);
                     }
                     break;
                 }
@@ -936,6 +1300,18 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Call, IlMeta.JsValue_GetEmpty);
                     il.Emit(OpCodes.Stobj, typeof(JsValue));
                     break;
+
+                case Op.ArgCount:
+                {
+                    int dstReg = code[pc + 1], dw = D(pc, dstReg);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Frame_Argc);
+                    if (kinds[dw] == RegKind.Int32) il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                    else if (kinds[dw] == RegKind.Double) { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
+                    else { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, locDbl); il.EmitRegAddr(locR0, dstReg); il.Emit(OpCodes.Ldloc, locDbl); il.EmitStoreNumberToAddr(); }
+                    break;
+                }
+
                 case Op.LoadThis:
                 {
                     var lblNotEmpty = il.DefineLabel();
@@ -966,8 +1342,18 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Br, lblNotEmpty);
                     il.MarkLabel(lblThrow);
                     il.EmitSetPc(pc + 1);
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowThisTdz);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_ThisTdzError);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowThisTdz);
+                    }
                     il.MarkLabel(lblNotEmpty);
                     il.EmitRegAddr(locR0, code[pc + 1]);
                     il.Emit(OpCodes.Ldloc, locJsVal);
@@ -975,48 +1361,47 @@ internal static class OptimizingJitCompiler
                     break;
                 }
 
-                // -------------------------------------------------- UNBOXED ARITHMETIC (THE HOT CORE!)
+                // -------------------------------------------------- UNBOXED ARITHMETIC
                 case Op.Inc:
                 case Op.Dec:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
                     bool isInc = op == Op.Inc;
-                    if (kinds[dst] == RegKind.Int32 && kinds[src] == RegKind.Int32)
+                    if (kinds[dw] == RegKind.Int32 && IsInt32Web(sw, out int cv, out bool swConst))
                     {
-                        if (isInc && a.SafeInt32Counter[dst] && dst == src)
+                        bool noOverflow = a.WebOnlyBitwiseTruncated[dw]
+                            || (isInc && a.WebSafeInt32Counter[dw] && dw == sw)
+                            || (!isInc && a.WebSafeInt32Counter[sw] && dw != sw);
+                        if (noOverflow)
                         {
-                            // Proven non-overflowing loop counter: single native `inc` / `add eax, 1`!
-                            il.Emit(OpCodes.Ldloc, unboxed[src]!);
+                            if (swConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
                             il.Emit(OpCodes.Ldc_I4_1);
-                            il.Emit(OpCodes.Add);
-                            il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                            il.Emit(isInc ? OpCodes.Add : OpCodes.Sub);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
                         }
                         else
                         {
-                            // Overflow-checked int32 inc/dec
-                            var lblOk = il.DefineLabel();
-                            il.Emit(OpCodes.Ldloc, unboxed[src]!);
+                            if (swConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
                             il.Emit(OpCodes.Ldc_I4, isInc ? int.MaxValue : int.MinValue);
-                            il.Emit(OpCodes.Bne_Un_S, lblOk);
-                            EmitDeoptAt(pc);
-                            il.MarkLabel(lblOk);
-                            il.Emit(OpCodes.Ldloc, unboxed[src]!);
+                            il.Emit(OpCodes.Beq, GetDeoptStub(pc));
+                            if (swConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
                             il.Emit(OpCodes.Ldc_I4_1);
                             il.Emit(isInc ? OpCodes.Add : OpCodes.Sub);
-                            il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
                         }
                     }
-                    else if (kinds[dst] == RegKind.Double && kinds[src] is RegKind.Int32 or RegKind.Double)
+                    else if (kinds[dw] == RegKind.Double && IsNumericWeb(sw))
                     {
-                        EmitLoadAsDouble(src);
+                        EmitLoadWebAsDouble(sw);
                         il.Emit(OpCodes.Ldc_R8, 1.0);
                         il.Emit(isInc ? OpCodes.Add : OpCodes.Sub);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(src);
-                        EmitBoxedUnary(il, pc, dst, src, locR0, isInc ? static g => { g.Emit(OpCodes.Ldc_R8, 1.0); g.Emit(OpCodes.Add); } : static g => { g.Emit(OpCodes.Ldc_R8, 1.0); g.Emit(OpCodes.Sub); }, isInc ? IlMeta.Vm_JitIncSlow : IlMeta.Vm_JitDecSlow);
+                        MaterializeWebToMemory(sw);
+                        EmitBoxedUnary(il, pc, dstReg, srcReg, locR0, isInc ? static g => { g.Emit(OpCodes.Ldc_R8, 1.0); g.Emit(OpCodes.Add); } : static g => { g.Emit(OpCodes.Ldc_R8, 1.0); g.Emit(OpCodes.Sub); }, isInc ? IlMeta.Vm_JitIncSlow : IlMeta.Vm_JitDecSlow);
                     }
                     break;
                 }
@@ -1024,22 +1409,27 @@ internal static class OptimizingJitCompiler
                 case Op.AddI:
                 case Op.SubI:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2], imm = code[pc + 3];
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2], imm = code[pc + 3];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
                     bool isAdd = op == Op.AddI;
-                    if (kinds[dst] == RegKind.Int32 && kinds[src] == RegKind.Int32)
+                    if (kinds[dw] == RegKind.Int32 && IsInt32Web(sw, out int cv, out bool swConst))
                     {
-                        if (isAdd && a.SafeInt32Counter[dst] && dst == src)
+                        long signedDelta = isAdd ? (long)imm : -(long)imm;
+                        bool noOverflow = a.WebOnlyBitwiseTruncated[dw]
+                            || (isAdd && a.WebSafeInt32Counter[dw] && dw == sw)
+                            || (a.WebSafeInt32Counter[sw] && signedDelta >= -1024 && signedDelta <= 0)
+                            || (a.WebSafeInt32CounterMargin[sw] && signedDelta >= -1024 && signedDelta <= 1024);
+                        if (noOverflow)
                         {
-                            il.Emit(OpCodes.Ldloc, unboxed[src]!);
+                            if (swConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
                             il.EmitInt(imm);
-                            il.Emit(OpCodes.Add);
-                            il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                            il.Emit(isAdd ? OpCodes.Add : OpCodes.Sub);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
                         }
                         else
                         {
-                            var lblOk = il.DefineLabel();
-                            il.Emit(OpCodes.Ldloc, unboxed[src]!);
-                            il.Emit(OpCodes.Conv_I8);
+                            if (swConst) il.Emit(OpCodes.Ldc_I8, (long)cv);
+                            else { il.Emit(OpCodes.Ldloc, unboxed[sw]!); il.Emit(OpCodes.Conv_I8); }
                             il.Emit(OpCodes.Ldc_I8, (long)imm);
                             il.Emit(isAdd ? OpCodes.Add : OpCodes.Sub);
                             il.Emit(OpCodes.Stloc, locLong);
@@ -1047,25 +1437,23 @@ internal static class OptimizingJitCompiler
                             il.Emit(OpCodes.Conv_I4);
                             il.Emit(OpCodes.Conv_I8);
                             il.Emit(OpCodes.Ldloc, locLong);
-                            il.Emit(OpCodes.Beq_S, lblOk);
-                            EmitDeoptAt(pc);
-                            il.MarkLabel(lblOk);
+                            il.Emit(OpCodes.Bne_Un, GetDeoptStub(pc));
                             il.Emit(OpCodes.Ldloc, locLong);
                             il.Emit(OpCodes.Conv_I4);
-                            il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
                         }
                     }
-                    else if (kinds[dst] == RegKind.Double && kinds[src] is RegKind.Int32 or RegKind.Double)
+                    else if (kinds[dw] == RegKind.Double && IsNumericWeb(sw))
                     {
-                        EmitLoadAsDouble(src);
+                        EmitLoadWebAsDouble(sw);
                         il.Emit(OpCodes.Ldc_R8, (double)imm);
                         il.Emit(isAdd ? OpCodes.Add : OpCodes.Sub);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(src);
-                        EmitBoxedImmArith(il, pc, op, dst, src, imm, locR0);
+                        MaterializeWebToMemory(sw);
+                        EmitBoxedImmArith(il, pc, op, dstReg, srcReg, imm, locR0);
                     }
                     break;
                 }
@@ -1074,71 +1462,84 @@ internal static class OptimizingJitCompiler
                 case Op.Sub:
                 case Op.Mul:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[dst] == RegKind.Int32
-                        && IsInt32At(pc, ra, out int caVal, out bool raConst)
-                        && IsInt32At(pc, rb, out int cbVal, out bool rbConst))
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int dw = D(pc, dstReg), wa = U(pc, ra), wb = U(pc, rb);
+                    if (kinds[dw] == RegKind.Int32
+                        && IsInt32Web(wa, out int caVal, out bool raConst)
+                        && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        var lblOk = il.DefineLabel();
-                        if (raConst) il.Emit(OpCodes.Ldc_I8, (long)caVal);
-                        else { il.Emit(OpCodes.Ldloc, unboxed[ra]!); il.Emit(OpCodes.Conv_I8); }
-                        if (rbConst) il.Emit(OpCodes.Ldc_I8, (long)cbVal);
-                        else { il.Emit(OpCodes.Ldloc, unboxed[rb]!); il.Emit(OpCodes.Conv_I8); }
-                        il.Emit(op == Op.Add ? OpCodes.Add : op == Op.Sub ? OpCodes.Sub : OpCodes.Mul);
-                        il.Emit(OpCodes.Stloc, locLong);
-                        il.Emit(OpCodes.Ldloc, locLong);
-                        il.Emit(OpCodes.Conv_I4);
-                        il.Emit(OpCodes.Conv_I8);
-                        il.Emit(OpCodes.Ldloc, locLong);
-                        il.Emit(OpCodes.Beq_S, lblOk);
-                        EmitDeoptAt(pc);
-                        il.MarkLabel(lblOk);
-                        if (op == Op.Mul && !(rbConst && cbVal > 0 && (a.SafeInt32Counter[ra] || (raConst && caVal >= 0))))
+                        bool wrappingBitwise = a.WebOnlyBitwiseTruncated[dw]
+                            && (op != Op.Mul
+                                || (raConst && Math.Abs((long)caVal) <= (1 << 20) && !a.WebOnlyBitwiseTruncated[wb])
+                                || (rbConst && Math.Abs((long)cbVal) <= (1 << 20) && !a.WebOnlyBitwiseTruncated[wa]));
+                        if (wrappingBitwise)
                         {
-                            // Exact -0 check: if res == 0 && (a | b) < 0 -> -0.0 -> deopt!
-                            var lblNotNegZero = il.DefineLabel();
+                            // Exact wrapping 32-bit add/sub/small-mul feeding bitwise truncation (`(a + b) | 0` in SHA-256 / codecs!)
+                            if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                            if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[wb]!);
+                            il.Emit(op == Op.Add ? OpCodes.Add : op == Op.Sub ? OpCodes.Sub : OpCodes.Mul);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                        }
+                        else
+                        {
+                            var lblDeopt = GetDeoptStub(pc);
+                            if (raConst) il.Emit(OpCodes.Ldc_I8, (long)caVal);
+                            else { il.Emit(OpCodes.Ldloc, unboxed[wa]!); il.Emit(OpCodes.Conv_I8); }
+                            if (rbConst) il.Emit(OpCodes.Ldc_I8, (long)cbVal);
+                            else { il.Emit(OpCodes.Ldloc, unboxed[wb]!); il.Emit(OpCodes.Conv_I8); }
+                            il.Emit(op == Op.Add ? OpCodes.Add : op == Op.Sub ? OpCodes.Sub : OpCodes.Mul);
+                            il.Emit(OpCodes.Stloc, locLong);
                             il.Emit(OpCodes.Ldloc, locLong);
                             il.Emit(OpCodes.Conv_I4);
-                            il.Emit(OpCodes.Brtrue_S, lblNotNegZero);
-                            if (rbConst && cbVal > 0 && !raConst)
+                            il.Emit(OpCodes.Conv_I8);
+                            il.Emit(OpCodes.Ldloc, locLong);
+                            il.Emit(OpCodes.Bne_Un, lblDeopt);
+                            if (op == Op.Mul && !(rbConst && cbVal > 0 && (a.WebSafeInt32Counter[wa] || (raConst && caVal >= 0)))
+                                             && !(raConst && caVal > 0 && (a.WebSafeInt32Counter[wb] || (rbConst && cbVal >= 0))))
                             {
-                                il.Emit(OpCodes.Ldloc, unboxed[ra]!);
-                                il.Emit(OpCodes.Ldc_I4_0);
-                                il.Emit(OpCodes.Bge_S, lblNotNegZero);
+                                var lblNotNegZero = il.DefineLabel();
+                                il.Emit(OpCodes.Ldloc, locLong);
+                                il.Emit(OpCodes.Conv_I4);
+                                il.Emit(OpCodes.Brtrue_S, lblNotNegZero);
+                                if (rbConst && cbVal > 0 && !raConst)
+                                {
+                                    il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                                    il.Emit(OpCodes.Ldc_I4_0);
+                                    il.Emit(OpCodes.Blt, lblDeopt);
+                                }
+                                else if (raConst && caVal > 0 && !rbConst)
+                                {
+                                    il.Emit(OpCodes.Ldloc, unboxed[wb]!);
+                                    il.Emit(OpCodes.Ldc_I4_0);
+                                    il.Emit(OpCodes.Blt, lblDeopt);
+                                }
+                                else
+                                {
+                                    EmitLoadWebAsInt32(wa);
+                                    EmitLoadWebAsInt32(wb);
+                                    il.Emit(OpCodes.Or);
+                                    il.Emit(OpCodes.Ldc_I4_0);
+                                    il.Emit(OpCodes.Blt, lblDeopt);
+                                }
+                                il.MarkLabel(lblNotNegZero);
                             }
-                            else if (raConst && caVal > 0 && !rbConst)
-                            {
-                                il.Emit(OpCodes.Ldloc, unboxed[rb]!);
-                                il.Emit(OpCodes.Ldc_I4_0);
-                                il.Emit(OpCodes.Bge_S, lblNotNegZero);
-                            }
-                            else
-                            {
-                                EmitLoadAsInt32At(pc, ra);
-                                EmitLoadAsInt32At(pc, rb);
-                                il.Emit(OpCodes.Or);
-                                il.Emit(OpCodes.Ldc_I4_0);
-                                il.Emit(OpCodes.Bge_S, lblNotNegZero);
-                            }
-                            EmitDeoptAt(pc);
-                            il.MarkLabel(lblNotNegZero);
+                            il.Emit(OpCodes.Ldloc, locLong);
+                            il.Emit(OpCodes.Conv_I4);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
                         }
-                        il.Emit(OpCodes.Ldloc, locLong);
-                        il.Emit(OpCodes.Conv_I4);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
                     }
-                    else if (kinds[dst] == RegKind.Double && IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    else if (kinds[dw] == RegKind.Double && IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsDoubleAt(pc, ra);
-                        EmitLoadAsDoubleAt(pc, rb);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         il.Emit(op == Op.Add ? OpCodes.Add : op == Op.Sub ? OpCodes.Sub : OpCodes.Mul);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryArith(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryArith(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
@@ -1146,71 +1547,66 @@ internal static class OptimizingJitCompiler
                 case Op.Div:
                 case Op.Exp:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[dst] == RegKind.Double && IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int dw = D(pc, dstReg), wa = U(pc, ra), wb = U(pc, rb);
+                    if (kinds[dw] == RegKind.Double && IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsDoubleAt(pc, ra);
-                        EmitLoadAsDoubleAt(pc, rb);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         if (op == Op.Div) il.Emit(OpCodes.Div);
                         else il.Emit(OpCodes.Call, IlMeta.MathBuiltins_Pow);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryArith(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryArith(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
 
                 case Op.Mod:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[dst] == RegKind.Int32
-                        && IsInt32At(pc, ra, out int caVal, out bool raConst)
-                        && IsInt32At(pc, rb, out int cbVal, out bool rbConst))
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int dw = D(pc, dstReg), wa = U(pc, ra), wb = U(pc, rb);
+                    if (kinds[dw] == RegKind.Int32
+                        && IsInt32Web(wa, out int caVal, out bool raConst)
+                        && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        // Fast non-negative int32 mod: a >= 0 && b > 0 -> native `rem`!
-                        // When b is a dominating positive constant (e.g. 1000003), emitting `ldc.i4` lets RyuJIT
-                        // compile `% 1000003` into a 3-cycle magic reciprocal multiply instead of a 35-cycle `idiv`!
+                        bool raNonNeg = a.WebSafeInt32Counter[wa] || (raConst && caVal >= 0);
                         bool rbPosConst = rbConst && cbVal > 0;
-                        var lblDeoptMod = il.DefineLabel();
-                        var lblDoneMod = il.DefineLabel();
-                        if (!(raConst && caVal >= 0))
+                        var lblDeopt = GetDeoptStub(pc);
+                        if (!raNonNeg)
                         {
-                            EmitLoadAsInt32At(pc, ra);
+                            EmitLoadWebAsInt32(wa);
                             il.Emit(OpCodes.Ldc_I4_0);
-                            il.Emit(OpCodes.Blt_S, lblDeoptMod);
+                            il.Emit(OpCodes.Blt, lblDeopt);
                         }
                         if (!rbPosConst)
                         {
-                            EmitLoadAsInt32At(pc, rb);
+                            EmitLoadWebAsInt32(wb);
                             il.Emit(OpCodes.Ldc_I4_0);
-                            il.Emit(OpCodes.Ble_S, lblDeoptMod);
+                            il.Emit(OpCodes.Ble, lblDeopt);
                         }
-                        EmitLoadAsInt32At(pc, ra);
+                        EmitLoadWebAsInt32(wa);
                         if (rbPosConst) il.EmitInt(cbVal);
-                        else EmitLoadAsInt32At(pc, rb);
+                        else EmitLoadWebAsInt32(wb);
                         il.Emit(OpCodes.Rem);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
-                        il.Emit(OpCodes.Br_S, lblDoneMod);
-                        il.MarkLabel(lblDeoptMod);
-                        EmitDeoptAt(pc);
-                        il.MarkLabel(lblDoneMod);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
-                    else if (kinds[dst] == RegKind.Double && IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    else if (kinds[dw] == RegKind.Double && IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsDoubleAt(pc, ra);
-                        EmitLoadAsDoubleAt(pc, rb);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         il.Emit(OpCodes.Call, IlMeta.Vm_JitMod);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryArith(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryArith(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
@@ -1221,18 +1617,26 @@ internal static class OptimizingJitCompiler
                 case Op.Shl:
                 case Op.Shr:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[dst] <= RegKind.Double && IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int dw = D(pc, dstReg), wa = U(pc, ra), wb = U(pc, rb);
+                    if (kinds[dw] <= RegKind.Double && IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsInt32At(pc, ra);
-                        if ((op == Op.Shl || op == Op.Shr) && a.TryGetConstInt32At(pc, rb, out int sh))
+                        EmitLoadWebAsInt32(wa);
+                        if ((op == Op.Shl || op == Op.Shr) && a.TryGetConstInt32Web(wb, out int sh))
                         {
-                            il.EmitInt(sh & 31);
-                            il.Emit(op == Op.Shl ? OpCodes.Shl : OpCodes.Shr);
+                            if ((sh & 31) != 0)
+                            {
+                                il.EmitInt(sh & 31);
+                                il.Emit(op == Op.Shl ? OpCodes.Shl : OpCodes.Shr);
+                            }
+                        }
+                        else if (op == Op.BitOr && a.TryGetConstInt32Web(wb, out int orImm) && orImm == 0)
+                        {
+                            // `x | 0` -> already converted to Int32 by EmitLoadWebAsInt32(wa)!
                         }
                         else
                         {
-                            EmitLoadAsInt32At(pc, rb);
+                            EmitLoadWebAsInt32(wb);
                             switch (op)
                             {
                                 case Op.BitAnd: il.Emit(OpCodes.And); break;
@@ -1242,109 +1646,269 @@ internal static class OptimizingJitCompiler
                                 case Op.Shr: il.EmitInt(31); il.Emit(OpCodes.And); il.Emit(OpCodes.Shr); break;
                             }
                         }
-                        if (kinds[dst] == RegKind.Int32) il.Emit(OpCodes.Stloc, unboxed[dst]!);
-                        else { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
+                        if (kinds[dw] == RegKind.Int32) il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                        else { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryBitwise(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryBitwise(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
 
                 case Op.UShr:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[dst] == RegKind.Int32 && IsNumericAt(pc, ra) && a.TryGetConstInt32At(pc, rb, out int sh) && (sh & 31) >= 1)
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int dw = D(pc, dstReg), wa = U(pc, ra), wb = U(pc, rb);
+                    if (kinds[dw] == RegKind.Int32 && IsNumericWeb(wa) && a.TryGetConstInt32Web(wb, out int sh) && (sh & 31) >= 1)
                     {
-                        // Unsigned right shift by >= 1 always clears the sign bit (result in 0..0x7FFFFFFF -> exact signed Int32!)
-                        EmitLoadAsInt32At(pc, ra);
+                        EmitLoadWebAsInt32(wa);
                         il.EmitInt(sh & 31);
                         il.Emit(OpCodes.Shr_Un);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
-                    else if (kinds[dst] == RegKind.Double && IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    else if (kinds[dw] == RegKind.Double && IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsInt32At(pc, ra);
-                        if (a.TryGetConstInt32At(pc, rb, out int sh2))
+                        EmitLoadWebAsInt32(wa);
+                        if (a.TryGetConstInt32Web(wb, out int sh2))
                         {
-                            il.EmitInt(sh2 & 31);
+                            if ((sh2 & 31) != 0)
+                            {
+                                il.EmitInt(sh2 & 31);
+                                il.Emit(OpCodes.Shr_Un);
+                            }
                         }
                         else
                         {
-                            EmitLoadAsInt32At(pc, rb);
+                            EmitLoadWebAsInt32(wb);
                             il.EmitInt(31);
                             il.Emit(OpCodes.And);
+                            il.Emit(OpCodes.Shr_Un);
                         }
-                        il.Emit(OpCodes.Shr_Un);
                         il.Emit(OpCodes.Conv_R_Un);
                         il.Emit(OpCodes.Conv_R8);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryBitwise(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryBitwise(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
 
                 case Op.BitNot:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    if (kinds[dst] <= RegKind.Double && kinds[src] <= RegKind.Double)
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
+                    if (kinds[dw] <= RegKind.Double && IsNumericWeb(sw))
                     {
-                        EmitLoadAsInt32(src);
+                        EmitLoadWebAsInt32(sw);
                         il.Emit(OpCodes.Not);
-                        if (kinds[dst] == RegKind.Int32) il.Emit(OpCodes.Stloc, unboxed[dst]!);
-                        else { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, unboxed[dst]!); }
+                        if (kinds[dw] == RegKind.Int32) il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                        else { il.Emit(OpCodes.Conv_R8); il.Emit(OpCodes.Stloc, unboxed[dw]!); }
                     }
                     else
                     {
-                        MaterializeRegToMemory(src);
+                        MaterializeWebToMemory(sw);
+                        var lblSlow = il.DefineLabel();
+                        var lblDone = il.DefineLabel();
+                        il.EmitRegAddr(locR0, srcReg);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Ldc_I8, 15L);
+                        il.Emit(OpCodes.Ble_Un, lblSlow);
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.EmitRegAddr(locR0, srcReg);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Call, IlMeta.Operations_NumberBitsToInt32);
+                        il.Emit(OpCodes.Not);
+                        il.Emit(OpCodes.Conv_R8);
+                        il.EmitStoreNumberToAddr();
+                        il.Emit(OpCodes.Br, lblDone);
+                        il.MarkLabel(lblSlow);
                         il.EmitSetPc(pc + 1);
                         il.Emit(OpCodes.Ldarg_0);
                         il.Emit(OpCodes.Ldarg_1);
                         il.EmitInt(pc);
                         il.Emit(OpCodes.Call, IlMeta.Vm_JitRareOp);
                         il.Emit(OpCodes.Pop);
+                        il.MarkLabel(lblDone);
                     }
                     break;
                 }
 
                 case Op.Neg:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    if (kinds[dst] == RegKind.Double && kinds[src] <= RegKind.Double)
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
+                    if (kinds[dw] == RegKind.Double && IsNumericWeb(sw))
                     {
-                        EmitLoadAsDouble(src);
+                        EmitLoadWebAsDouble(sw);
                         il.Emit(OpCodes.Neg);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
                     }
                     else
                     {
-                        MaterializeRegToMemory(src);
-                        EmitBoxedUnary(il, pc, dst, src, locR0, static g => g.Emit(OpCodes.Neg), IlMeta.Vm_JitNegSlow);
+                        MaterializeWebToMemory(sw);
+                        EmitBoxedUnary(il, pc, dstReg, srcReg, locR0, static g => g.Emit(OpCodes.Neg), IlMeta.Vm_JitNegSlow);
                     }
                     break;
                 }
 
                 case Op.Plus:
-                case Op.ToNumeric:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    if (kinds[dst] == RegKind.Double && kinds[src] <= RegKind.Double)
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
+                    if (kinds[dw] == RegKind.Double)
                     {
-                        EmitLoadAsDouble(src);
-                        il.Emit(OpCodes.Stloc, unboxed[dst]!);
+                        if (IsNumericWeb(sw))
+                        {
+                            EmitLoadWebAsDouble(sw);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                        }
+                        else
+                        {
+                            var lblNotNum = il.DefineLabel();
+                            var lblNotTrue = il.DefineLabel();
+                            var lblNotFalse = il.DefineLabel();
+                            var lblStored = il.DefineLabel();
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                            il.Emit(OpCodes.Ldc_I8, 15L);
+                            il.Emit(OpCodes.Ble_Un, lblNotNum);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.EmitLoadNumberFromAddr();
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                            il.Emit(OpCodes.Br, lblStored);
+
+                            il.MarkLabel(lblNotNum);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                            il.Emit(OpCodes.Ldc_I8, (long)JsValue.TrueBits);
+                            il.Emit(OpCodes.Bne_Un, lblNotTrue);
+                            il.Emit(OpCodes.Ldc_R8, 1.0);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                            il.Emit(OpCodes.Br, lblStored);
+
+                            il.MarkLabel(lblNotTrue);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                            il.Emit(OpCodes.Ldc_I8, (long)JsValue.FalseBits);
+                            il.Emit(OpCodes.Bne_Un, lblNotFalse);
+                            il.Emit(OpCodes.Ldc_R8, 0.0);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                            il.Emit(OpCodes.Br, lblStored);
+
+                            il.MarkLabel(lblNotFalse);
+                            il.EmitSetPc(pc + 1);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Call, IlMeta.Vm_JitPlusDoubleSlow);
+                            il.Emit(OpCodes.Stloc, unboxed[dw]!);
+
+                            il.MarkLabel(lblStored);
+                        }
                     }
                     else
                     {
-                        MaterializeRegToMemory(src);
-                        EmitBoxedPlusOrToNumeric(il, pc, dst, src, locR0, op == Op.Plus ? IlMeta.Vm_JitPlusSlow : IlMeta.Vm_JitToNumericSlow);
+                        MaterializeWebToMemory(sw);
+                        EmitBoxedPlusOrToNumeric(il, pc, dstReg, srcReg, locR0, IlMeta.Vm_JitPlusSlow);
+                    }
+                    break;
+                }
+
+                case Op.ToNumeric:
+                {
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int dw = D(pc, dstReg), sw = U(pc, srcReg);
+                    if (kinds[dw] == RegKind.Double && IsNumericWeb(sw))
+                    {
+                        EmitLoadWebAsDouble(sw);
+                        il.Emit(OpCodes.Stloc, unboxed[dw]!);
+                    }
+                    else
+                    {
+                        MaterializeWebToMemory(sw);
+                        EmitBoxedPlusOrToNumeric(il, pc, dstReg, srcReg, locR0, IlMeta.Vm_JitToNumericSlow);
+                    }
+                    break;
+                }
+
+                case Op.AddConst:
+                {
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2], kIdx = code[pc + 3];
+                    int sw = U(pc, srcReg);
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, dstReg);
+                    il.Emit(OpCodes.Ldarg_0);
+                    if (IsInt32Web(sw, out int cv, out bool isConst))
+                    {
+                        if (isConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
+                        il.EmitConstAddr(locK!, kIdx);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitAddConstInt32);
+                    }
+                    else if (IsNumericWeb(sw))
+                    {
+                        EmitLoadWebAsDouble(sw);
+                        il.EmitConstAddr(locK!, kIdx);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitAddConstDouble);
+                    }
+                    else
+                    {
+                        il.EmitRegAddr(locR0, srcReg);
+                        il.EmitConstAddr(locK!, kIdx);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitAddConst);
+                    }
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+                }
+
+                case Op.ToStringOp:
+                {
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int sw = U(pc, srcReg);
+                    if (IsInt32Web(sw, out int cv, out bool isConst))
+                    {
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.Emit(OpCodes.Ldarg_0);
+                        if (isConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[sw]!);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitInt32ToString);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    else if (IsNumericWeb(sw))
+                    {
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.Emit(OpCodes.Ldarg_0);
+                        EmitLoadWebAsDouble(sw);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitDoubleToString);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    else
+                    {
+                        var lblCall = il.DefineLabel();
+                        var lblDone = il.DefineLabel();
+                        il.EmitRegAddr(locR0, srcReg);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
+                        il.Emit(OpCodes.Bne_Un, lblCall);
+                        if (dstReg != srcReg)
+                        {
+                            il.EmitRegAddr(locR0, dstReg);
+                            il.EmitRegAddr(locR0, srcReg);
+                            il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                        }
+                        il.Emit(OpCodes.Br, lblDone);
+                        il.MarkLabel(lblCall);
+                        il.EmitSetPc(pc + 1);
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, srcReg);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitToString);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                        il.MarkLabel(lblDone);
                     }
                     break;
                 }
@@ -1360,16 +1924,17 @@ internal static class OptimizingJitCompiler
                 case Op.GeIJmpTrue:
                 {
                     int ra = code[pc + 1], imm = code[pc + 2], target = code[pc + 3];
+                    int wa = U(pc, ra);
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    if (kinds[ra] == RegKind.Int32)
+                    if (IsInt32Web(wa, out int caVal, out bool raConst))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[ra]!);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
                         il.EmitInt(imm);
                         il.Emit(BranchOpForIntCompare(op), lblTake);
                     }
-                    else if (kinds[ra] == RegKind.Double)
+                    else if (IsNumericWeb(wa))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[ra]!);
+                        EmitLoadWebAsDouble(wa);
                         il.Emit(OpCodes.Ldc_R8, (double)imm);
                         il.Emit(BaselineJitCompiler.BranchOpForFloatCompare(op), lblTake);
                     }
@@ -1400,23 +1965,24 @@ internal static class OptimizingJitCompiler
                 case Op.GeJmpTrue:
                 {
                     int ra = code[pc + 1], rb = code[pc + 2], target = code[pc + 3];
+                    int wa = U(pc, ra), wb = U(pc, rb);
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    if (IsInt32At(pc, ra, out int caVal, out bool raConst) && IsInt32At(pc, rb, out int cbVal, out bool rbConst))
+                    if (IsInt32Web(wa, out int caVal, out bool raConst) && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[ra]!);
-                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[rb]!);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[wb]!);
                         il.Emit(BranchOpForIntCompare(op), lblTake);
                     }
-                    else if (IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    else if (IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsDoubleAt(pc, ra);
-                        EmitLoadAsDoubleAt(pc, rb);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         il.Emit(BaselineJitCompiler.BranchOpForFloatCompare(op), lblTake);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
                         EmitBoxedCompareRegJmp(il, pc, op, ra, rb, target, labels[target], locR0, locInt);
                         break;
                     }
@@ -1436,23 +2002,24 @@ internal static class OptimizingJitCompiler
                 case Op.StrictNeJmpFalse:
                 {
                     int ra = code[pc + 1], rb = code[pc + 2], target = code[pc + 3];
+                    int wa = U(pc, ra), wb = U(pc, rb);
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    if (IsInt32At(pc, ra, out int caVal, out bool raConst) && IsInt32At(pc, rb, out int cbVal, out bool rbConst))
+                    if (IsInt32Web(wa, out int caVal, out bool raConst) && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[ra]!);
-                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[rb]!);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[wb]!);
                         il.Emit(op == Op.StrictEqJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
                     }
-                    else if (IsNumericAt(pc, ra) && IsNumericAt(pc, rb))
+                    else if (IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        EmitLoadAsDoubleAt(pc, ra);
-                        EmitLoadAsDoubleAt(pc, rb);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         il.Emit(op == Op.StrictEqJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
                         var lblNext = il.DefineLabel();
                         il.EmitRegAddr(locR0, ra);
                         il.EmitRegAddr(locR0, rb);
@@ -1479,23 +2046,24 @@ internal static class OptimizingJitCompiler
                 case Op.StrictNeKJmpFalse:
                 {
                     int ra = code[pc + 1], kIdx = code[pc + 2], target = code[pc + 3];
+                    int wa = U(pc, ra);
                     var kv = t.Constants[kIdx];
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    if (kv.IsNumber && kinds[ra] == RegKind.Int32 && (int)kv.Num == kv.Num)
+                    if (kv.IsNumber && IsInt32Web(wa, out int caVal, out bool raConst) && (int)kv.Num == kv.Num)
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[ra]!);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
                         il.EmitInt((int)kv.Num);
                         il.Emit(op == Op.StrictEqKJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
                     }
-                    else if (kv.IsNumber && kinds[ra] <= RegKind.Double)
+                    else if (kv.IsNumber && IsNumericWeb(wa))
                     {
-                        EmitLoadAsDouble(ra);
+                        EmitLoadWebAsDouble(wa);
                         il.Emit(OpCodes.Ldc_R8, kv.Num);
                         il.Emit(op == Op.StrictEqKJmpFalse ? OpCodes.Bne_Un : OpCodes.Beq, lblTake);
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
+                        MaterializeWebToMemory(wa);
                         var lblNext = il.DefineLabel();
                         il.EmitRegAddr(locR0, ra);
                         il.EmitConstAddr(locK!, kIdx);
@@ -1523,12 +2091,13 @@ internal static class OptimizingJitCompiler
                 case Op.Gt:
                 case Op.Ge:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[ra] == RegKind.Int32 && kinds[rb] == RegKind.Int32)
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int wa = U(pc, ra), wb = U(pc, rb);
+                    if (IsInt32Web(wa, out int caVal, out bool raConst) && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        il.Emit(OpCodes.Ldloc, unboxed[ra]!);
-                        il.Emit(OpCodes.Ldloc, unboxed[rb]!);
+                        il.EmitRegAddr(locR0, dstReg);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[wb]!);
                         switch (op)
                         {
                             case Op.Lt: il.Emit(OpCodes.Clt); break;
@@ -1539,11 +2108,11 @@ internal static class OptimizingJitCompiler
                         il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
                         il.Emit(OpCodes.Stobj, typeof(JsValue));
                     }
-                    else if (kinds[ra] <= RegKind.Double && kinds[rb] <= RegKind.Double)
+                    else if (IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        EmitLoadAsDouble(ra);
-                        EmitLoadAsDouble(rb);
+                        il.EmitRegAddr(locR0, dstReg);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         switch (op)
                         {
                             case Op.Lt: il.Emit(OpCodes.Clt); break;
@@ -1556,46 +2125,93 @@ internal static class OptimizingJitCompiler
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        EmitBoxedBinaryCompare(il, pc, op, dst, ra, rb, locR0);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        EmitBoxedBinaryCompare(il, pc, op, dstReg, ra, rb, locR0);
                     }
                     break;
                 }
 
                 case Op.StrictEq:
                 case Op.StrictNe:
+                case Op.Eq:
+                case Op.Ne:
                 {
-                    int dst = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
-                    if (kinds[ra] == RegKind.Int32 && kinds[rb] == RegKind.Int32)
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    int wa = U(pc, ra), wb = U(pc, rb);
+                    bool invert = op is Op.StrictNe or Op.Ne;
+                    if (IsInt32Web(wa, out int caVal, out bool raConst) && IsInt32Web(wb, out int cbVal, out bool rbConst))
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        il.Emit(OpCodes.Ldloc, unboxed[ra]!);
-                        il.Emit(OpCodes.Ldloc, unboxed[rb]!);
+                        il.EmitRegAddr(locR0, dstReg);
+                        if (raConst) il.EmitInt(caVal); else il.Emit(OpCodes.Ldloc, unboxed[wa]!);
+                        if (rbConst) il.EmitInt(cbVal); else il.Emit(OpCodes.Ldloc, unboxed[wb]!);
                         il.Emit(OpCodes.Ceq);
-                        if (op == Op.StrictNe) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
+                        if (invert) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
                         il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
                         il.Emit(OpCodes.Stobj, typeof(JsValue));
                     }
-                    else if (kinds[ra] <= RegKind.Double && kinds[rb] <= RegKind.Double)
+                    else if (IsNumericWeb(wa) && IsNumericWeb(wb))
                     {
-                        il.EmitRegAddr(locR0, dst);
-                        EmitLoadAsDouble(ra);
-                        EmitLoadAsDouble(rb);
+                        il.EmitRegAddr(locR0, dstReg);
+                        EmitLoadWebAsDouble(wa);
+                        EmitLoadWebAsDouble(wb);
                         il.Emit(OpCodes.Ceq);
-                        if (op == Op.StrictNe) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
+                        if (invert) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
                         il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
                         il.Emit(OpCodes.Stobj, typeof(JsValue));
                     }
                     else
                     {
-                        MaterializeRegToMemory(ra);
-                        MaterializeRegToMemory(rb);
-                        il.EmitRegAddr(locR0, dst);
+                        MaterializeWebToMemory(wa);
+                        MaterializeWebToMemory(wb);
+                        if (op is Op.Eq or Op.Ne) il.EmitSetPc(pc + 1);
+                        il.EmitRegAddr(locR0, dstReg);
+                        if (op is Op.Eq or Op.Ne) il.Emit(OpCodes.Ldarg_0);
                         il.EmitRegAddr(locR0, ra);
                         il.EmitRegAddr(locR0, rb);
-                        il.Emit(OpCodes.Call, IlMeta.Vm_JitStrictEquals);
-                        if (op == Op.StrictNe) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
+                        il.Emit(OpCodes.Call, op is Op.Eq or Op.Ne ? IlMeta.Vm_JitLooseEquals : IlMeta.Vm_JitStrictEquals);
+                        if (invert) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ceq); }
+                        il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+                        il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    }
+                    break;
+                }
+
+                case Op.In:
+                case Op.InstanceOf:
+                {
+                    int dstReg = code[pc + 1], ra = code[pc + 2], rb = code[pc + 3];
+                    MaterializeWebToMemory(U(pc, ra));
+                    MaterializeWebToMemory(U(pc, rb));
+                    il.EmitSetPc(pc + 1);
+                    if (hasHandlers)
+                    {
+                        var lblOk = il.DefineLabel();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, ra);
+                        il.EmitRegAddr(locR0, rb);
+                        il.Emit(OpCodes.Call, op == Op.In ? IlMeta.Vm_JitInNoThrow : IlMeta.Vm_JitInstanceOfNoThrow);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Ldloca, locJsVal);
+                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+                        il.Emit(OpCodes.Bne_Un, lblOk);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                        il.MarkLabel(lblOk);
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.Emit(OpCodes.Ldloca, locJsVal);
+                        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+                    }
+                    else
+                    {
+                        il.EmitRegAddr(locR0, dstReg);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, ra);
+                        il.EmitRegAddr(locR0, rb);
+                        il.Emit(OpCodes.Call, op == Op.In ? IlMeta.Vm_JitIn : IlMeta.Vm_JitInstanceOf);
                         il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
                         il.Emit(OpCodes.Stobj, typeof(JsValue));
                     }
@@ -1604,22 +2220,22 @@ internal static class OptimizingJitCompiler
 
                 case Op.Not:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    il.EmitRegAddr(locR0, dst);
-                    if (kinds[src] == RegKind.Int32)
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    int sw = U(pc, srcReg);
+                    il.EmitRegAddr(locR0, dstReg);
+                    if (IsInt32Web(sw, out int cv, out bool isConst))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[src]!);
-                        il.Emit(OpCodes.Ldc_I4_0);
-                        il.Emit(OpCodes.Ceq);
+                        if (isConst) il.EmitInt(cv == 0 ? 1 : 0);
+                        else
+                        {
+                            il.Emit(OpCodes.Ldloc, unboxed[sw]!);
+                            il.Emit(OpCodes.Ldc_I4_0);
+                            il.Emit(OpCodes.Ceq);
+                        }
                     }
-                    else if (kinds[src] == RegKind.Double)
+                    else if (IsNumericWeb(sw))
                     {
-                        // !d is true iff d == 0 || NaN, i.e., !(d != 0)
-                        il.Emit(OpCodes.Ldloc, unboxed[src]!);
-                        il.Emit(OpCodes.Ldc_R8, 0.0);
-                        il.Emit(OpCodes.Ceq); // wait: NaN == 0 is false! Use (d > 0 || d < 0) == false: Math.Abs(d) > 0
-                        il.Emit(OpCodes.Pop);
-                        il.Emit(OpCodes.Ldloc, unboxed[src]!);
+                        EmitLoadWebAsDouble(sw);
                         il.Emit(OpCodes.Call, IlMeta.Math_Abs);
                         il.Emit(OpCodes.Ldc_R8, 0.0);
                         il.Emit(OpCodes.Cgt);
@@ -1628,7 +2244,7 @@ internal static class OptimizingJitCompiler
                     }
                     else
                     {
-                        il.EmitRegAddr(locR0, src);
+                        il.EmitRegAddr(locR0, srcReg);
                         il.Emit(OpCodes.Call, IlMeta.Vm_JitTruthy);
                         il.Emit(OpCodes.Ldc_I4_0);
                         il.Emit(OpCodes.Ceq);
@@ -1640,10 +2256,10 @@ internal static class OptimizingJitCompiler
 
                 case Op.Typeof:
                 {
-                    int dst = code[pc + 1], src = code[pc + 2];
-                    MaterializeRegToMemory(src);
-                    il.EmitRegAddr(locR0, dst);
-                    il.EmitRegAddr(locR0, src);
+                    int dstReg = code[pc + 1], srcReg = code[pc + 2];
+                    MaterializeWebToMemory(U(pc, srcReg));
+                    il.EmitRegAddr(locR0, dstReg);
+                    il.EmitRegAddr(locR0, srcReg);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitTypeof);
                     il.Emit(OpCodes.Stobj, typeof(JsValue));
                     break;
@@ -1661,24 +2277,25 @@ internal static class OptimizingJitCompiler
                 case Op.JmpTrue:
                 case Op.JmpFalse:
                 {
-                    int cond = code[pc + 1], target = code[pc + 2];
+                    int condReg = code[pc + 1], target = code[pc + 2];
+                    int cw = U(pc, condReg);
                     bool jmpTrue = op == Op.JmpTrue;
                     var lblTake = target <= pc ? il.DefineLabel() : labels[target];
-                    if (kinds[cond] == RegKind.Int32)
+                    if (IsInt32Web(cw, out int cv, out bool isConst))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[cond]!);
+                        if (isConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[cw]!);
                         il.Emit(jmpTrue ? OpCodes.Brtrue : OpCodes.Brfalse, lblTake);
                     }
-                    else if (kinds[cond] == RegKind.Double)
+                    else if (IsNumericWeb(cw))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[cond]!);
+                        EmitLoadWebAsDouble(cw);
                         il.Emit(OpCodes.Call, IlMeta.Math_Abs);
                         il.Emit(OpCodes.Ldc_R8, 0.0);
                         il.Emit(jmpTrue ? OpCodes.Bgt : OpCodes.Ble_Un, lblTake);
                     }
                     else
                     {
-                        il.EmitRegAddr(locR0, cond);
+                        il.EmitRegAddr(locR0, condReg);
                         il.Emit(OpCodes.Call, IlMeta.Vm_JitTruthy);
                         il.Emit(jmpTrue ? OpCodes.Brtrue : OpCodes.Brfalse, lblTake);
                     }
@@ -1722,8 +2339,16 @@ internal static class OptimizingJitCompiler
                     int n = code[pc + 2];
                     var swLabels = new Label[n];
                     for (int i = 0; i < n; i++) swLabels[i] = labels[code[pc + 3 + i]];
-                    if (kinds[code[pc + 1]] == RegKind.Int32) il.Emit(OpCodes.Ldloc, unboxed[code[pc + 1]]!);
-                    else { EmitLoadAsDouble(code[pc + 1]); il.Emit(OpCodes.Conv_I4); }
+                    int dw = U(pc, code[pc + 1]);
+                    if (IsInt32Web(dw, out int cv, out bool isConst))
+                    {
+                        if (isConst) il.EmitInt(cv); else il.Emit(OpCodes.Ldloc, unboxed[dw]!);
+                    }
+                    else
+                    {
+                        EmitLoadWebAsDouble(dw);
+                        il.Emit(OpCodes.Conv_I4);
+                    }
                     il.Emit(OpCodes.Switch, swLabels);
                     break;
                 }
@@ -1731,20 +2356,20 @@ internal static class OptimizingJitCompiler
                 // -------------------------------------------------- ENVIRONMENTS & GLOBALS
                 case Op.LdEnv:
                 {
-                    int dst = code[pc + 1], depth = code[pc + 2], slot = code[pc + 3];
+                    int dstReg = code[pc + 1], depth = code[pc + 2], slot = code[pc + 3];
                     EmitWalkEnv(il, depth, locEnv);
                     il.Emit(OpCodes.Ldloc, locEnv);
                     il.Emit(OpCodes.Ldfld, IlMeta.Env_Slots);
                     il.EmitInt(slot);
                     il.Emit(OpCodes.Ldelem, typeof(JsValue));
                     il.Emit(OpCodes.Stloc, locJsVal);
-                    EmitStoreBoxedResultIntoDst(pc, dst, locJsVal);
+                    EmitStoreBoxedResultIntoDst(pc, D(pc, dstReg), dstReg, locJsVal);
                     break;
                 }
 
                 case Op.LdEnvChk:
                 {
-                    int dst = code[pc + 1], depth = code[pc + 2], slot = code[pc + 3], nameConst = code[pc + 4];
+                    int dstReg = code[pc + 1], depth = code[pc + 2], slot = code[pc + 3], nameConst = code[pc + 4];
                     var lblOk = il.DefineLabel();
                     EmitWalkEnv(il, depth, locEnv);
                     il.Emit(OpCodes.Ldloc, locEnv);
@@ -1757,24 +2382,37 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
                     il.Emit(OpCodes.Bne_Un, lblOk);
                     il.EmitSetPc(pc + 1);
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Ldarg_1);
-                    il.EmitInt(nameConst);
-                    il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowTdz);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TdzError);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowTdz);
+                    }
                     il.MarkLabel(lblOk);
-                    EmitStoreBoxedResultIntoDst(pc, dst, locJsVal);
+                    EmitStoreBoxedResultIntoDst(pc, D(pc, dstReg), dstReg, locJsVal);
                     break;
                 }
 
                 case Op.StEnv:
                 {
                     int depth = code[pc + 1], slot = code[pc + 2], valReg = code[pc + 3];
+                    int vw = U(pc, valReg);
                     EmitWalkEnv(il, depth, locEnv);
                     il.Emit(OpCodes.Ldloc, locEnv);
                     il.Emit(OpCodes.Ldfld, IlMeta.Env_Slots);
                     il.EmitInt(slot);
                     il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                    if (kinds[valReg] <= RegKind.Double) { EmitLoadAsDouble(valReg); il.EmitStoreNumberToAddr(); }
+                    if (IsNumericWeb(vw)) { EmitLoadWebAsDouble(vw); il.EmitStoreNumberToAddr(); }
                     else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
                     break;
                 }
@@ -1782,6 +2420,7 @@ internal static class OptimizingJitCompiler
                 case Op.StEnvChk:
                 {
                     int depth = code[pc + 1], slot = code[pc + 2], valReg = code[pc + 3], nameConst = code[pc + 4];
+                    int vw = U(pc, valReg);
                     var lblOk = il.DefineLabel();
                     EmitWalkEnv(il, depth, locEnv);
                     il.Emit(OpCodes.Ldloc, locEnv);
@@ -1792,17 +2431,58 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
                     il.Emit(OpCodes.Bne_Un, lblOk);
                     il.EmitSetPc(pc + 1);
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Ldarg_1);
-                    il.EmitInt(nameConst);
-                    il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowTdz);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TdzError);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowTdz);
+                    }
                     il.MarkLabel(lblOk);
                     il.Emit(OpCodes.Ldloc, locEnv);
                     il.Emit(OpCodes.Ldfld, IlMeta.Env_Slots);
                     il.EmitInt(slot);
                     il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                    if (kinds[valReg] <= RegKind.Double) { EmitLoadAsDouble(valReg); il.EmitStoreNumberToAddr(); }
+                    if (IsNumericWeb(vw)) { EmitLoadWebAsDouble(vw); il.EmitStoreNumberToAddr(); }
                     else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+                    break;
+                }
+
+                case Op.CheckTdz:
+                {
+                    int reg = code[pc + 1], nameConst = code[pc + 2];
+                    var lblOk = il.DefineLabel();
+                    il.EmitRegAddr(locR0, reg);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+                    il.Emit(OpCodes.Bne_Un, lblOk);
+                    il.EmitSetPc(pc + 1);
+                    if (hasHandlers)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_TdzError);
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.EmitInt(nameConst);
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowTdz);
+                    }
+                    il.MarkLabel(lblOk);
                     break;
                 }
 
@@ -1849,16 +2529,16 @@ internal static class OptimizingJitCompiler
 
                 case Op.GetGlobal:
                 {
-                    int dst = code[pc + 1], nameConst = code[pc + 2], icIdx = code[pc + 3];
+                    int dstReg = code[pc + 1], nameConst = code[pc + 2], icIdx = code[pc + 3];
                     EmitGetGlobalIntoLocal(il, pc, t.Constants[nameConst].AsStringUnchecked, icIdx, locIcs!, locIc!, locJsVal);
-                    EmitStoreBoxedResultIntoDst(pc, dst, locJsVal);
+                    EmitStoreBoxedResultIntoDst(pc, D(pc, dstReg), dstReg, locJsVal);
                     break;
                 }
 
                 case Op.SetGlobal:
                 {
                     int nameConst = code[pc + 1], valReg = code[pc + 2], icIdx = code[pc + 3];
-                    MaterializeRegToMemory(valReg);
+                    MaterializeWebToMemory(U(pc, valReg));
                     EmitSetGlobalBoxed(il, pc, t.Constants[nameConst].AsStringUnchecked, valReg, icIdx, isStrict, locR0, locIcs!, locIc!);
                     break;
                 }
@@ -1866,54 +2546,65 @@ internal static class OptimizingJitCompiler
                 // -------------------------------------------------- PROPERTIES & UNBOXED ELEMENTS
                 case Op.GetProp:
                 {
-                    int dst = code[pc + 1], objReg = code[pc + 2], propConst = code[pc + 3], icIdx = code[pc + 4];
-                    regKnownPropName[dst] = t.Constants[propConst].IsString ? t.Constants[propConst].AsStringUnchecked : null;
-                    EmitGetPropTier2(il, pc, dst, objReg, propConst, icIdx, kinds[dst], unboxed[dst], locR0, locIcs!, locIc!, locK!, locJsObj, locObj, locJsVal, EmitStoreBoxedResultIntoDst);
+                    int dstReg = code[pc + 1], objReg = code[pc + 2], propConst = code[pc + 3], icIdx = code[pc + 4];
+                    int dw = D(pc, dstReg);
+                    regKnownPropName[dstReg] = t.Constants[propConst].IsString ? t.Constants[propConst].AsStringUnchecked : null;
+                    EmitGetPropTier2(il, pc, dstWeb: dw, dstReg, objReg, propConst, icIdx, kinds[dw], unboxed[dw],
+                        hasHandlers, lblLocalUnwind, locR0, locIcs!, locIc!, locK!, locJsObj, locObj, locJsVal, EmitStoreBoxedResultIntoDst);
                     break;
                 }
 
                 case Op.SetProp:
                 {
                     int objReg = code[pc + 1], propConst = code[pc + 2], valReg = code[pc + 3], icIdx = code[pc + 4];
-                    EmitSetPropTier2(il, pc, objReg, propConst, valReg, icIdx, isStrict, kinds[valReg], unboxed[valReg], locR0, locIcs!, locIc!, locK!, locJsObj, locInt, MaterializeRegToMemory);
+                    int vw = U(pc, valReg);
+                    EmitSetPropTier2(il, pc, objReg, propConst, valWeb: vw, valReg, icIdx, isStrict, kinds[vw], unboxed[vw],
+                        locR0, locIcs!, locIc!, locK!, locJsObj, locInt, MaterializeWebToMemory);
                     break;
                 }
 
                 case Op.GetElem:
                 {
-                    int dst = code[pc + 1], objReg = code[pc + 2], keyReg = code[pc + 3], icIdx = code[pc + 4];
-                    EmitGetElemTier2(il, pc, dst, objReg, keyReg, icIdx, kinds[dst], kinds[keyReg], unboxed[dst], unboxed[keyReg],
-                        locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locDbl, locInt, locJsVal, MaterializeRegToMemory, EmitStoreBoxedResultIntoDst);
+                    int dstReg = code[pc + 1], objReg = code[pc + 2], keyReg = code[pc + 3], icIdx = code[pc + 4];
+                    int dw = D(pc, dstReg), kw = U(pc, keyReg);
+                    EmitGetElemTier2(il, pc, dstWeb: dw, dstReg, objReg, keyWeb: kw, keyReg, icIdx, kinds[dw], kinds[kw], unboxed[dw], unboxed[kw],
+                        locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt, locJsVal, MaterializeWebToMemory, EmitStoreBoxedResultIntoDst);
                     break;
                 }
 
                 case Op.SetElem:
                 {
                     int objReg = code[pc + 1], keyReg = code[pc + 2], valReg = code[pc + 3], icIdx = code[pc + 4];
-                    EmitSetElemTier2(il, pc, objReg, keyReg, valReg, icIdx, isStrict, kinds[keyReg], kinds[valReg], unboxed[keyReg], unboxed[valReg],
-                        locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locDbl, locInt, MaterializeRegToMemory);
+                    int kw = U(pc, keyReg), vw = U(pc, valReg);
+                    EmitSetElemTier2(il, pc, objReg, keyWeb: kw, keyReg, valWeb: vw, valReg, icIdx, isStrict, kinds[kw], kinds[vw], unboxed[kw], unboxed[vw],
+                        locR0, locIcs!, locIc!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt, MaterializeWebToMemory);
                     break;
                 }
 
                 case Op.SetElemK:
                 {
                     int resReg = code[pc + 1], objReg = code[pc + 2], keyReg = code[pc + 3], kIdx = code[pc + 4], icIdx = code[pc + 5];
-                    EmitSetElemKTier2(il, pc, resReg, objReg, keyReg, kIdx, icIdx, isStrict, kinds[keyReg], unboxed[keyReg],
-                        locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locDbl, locInt, MaterializeRegToMemory);
-                    if (resReg >= 0 && kinds[resReg] <= RegKind.Double)
+                    int kw = U(pc, keyReg);
+                    EmitSetElemKTier2(il, pc, resReg, objReg, keyWeb: kw, keyReg, kIdx, icIdx, isStrict, kinds[kw], unboxed[kw],
+                        locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locObj, locDbl, locInt, MaterializeWebToMemory);
+                    if (resReg >= 0)
                     {
-                        il.EmitConstAddr(locK!, kIdx);
-                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                        il.Emit(OpCodes.Stloc, locJsVal);
-                        EmitStoreBoxedResultIntoDst(pc, resReg, locJsVal);
+                        int rw = D(pc, resReg);
+                        if (kinds[rw] <= RegKind.Double)
+                        {
+                            il.EmitConstAddr(locK!, kIdx);
+                            il.Emit(OpCodes.Ldobj, typeof(JsValue));
+                            il.Emit(OpCodes.Stloc, locJsVal);
+                            EmitStoreBoxedResultIntoDst(pc, rw, resReg, locJsVal);
+                        }
                     }
                     break;
                 }
 
                 case Op.DefinePropK:
                 {
-                    // Inline AddTransition IC fast path for object literals ({ a: x, b: y, c: z })!
                     int objReg = code[pc + 1], propConst = code[pc + 2], valReg = code[pc + 3], icIdx = code[pc + 4];
+                    int vw = U(pc, valReg);
                     var lblSlow = il.DefineLabel();
                     var lblDone = il.DefineLabel();
                     il.EmitIcAddr(locIcs!, icIdx);
@@ -1945,8 +2636,7 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldloc, locArrItems);
                     il.Emit(OpCodes.Ldloc, locInt);
                     il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                    if (kinds[valReg] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[valReg]!); il.EmitStoreNumberToAddr(); }
-                    else if (kinds[valReg] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[valReg]!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
+                    if (IsNumericWeb(vw)) { EmitLoadWebAsDouble(vw); il.EmitStoreNumberToAddr(); }
                     else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
                     il.Emit(OpCodes.Ldloc, locJsObj);
                     il.Emit(OpCodes.Ldloc, locIc!);
@@ -1959,7 +2649,7 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Br, lblDone);
 
                     il.MarkLabel(lblSlow);
-                    MaterializeRegToMemory(valReg);
+                    MaterializeWebToMemory(vw);
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.EmitRegAddr(locR0, objReg);
@@ -1974,14 +2664,79 @@ internal static class OptimizingJitCompiler
                 case Op.DefineFieldK:
                 {
                     int objReg = code[pc + 1], propConst = code[pc + 2], valReg = code[pc + 3], icIdx = code[pc + 4];
-                    MaterializeRegToMemory(valReg);
+                    int vw = U(pc, valReg);
+                    var lblSlow = il.DefineLabel();
+                    var lblDone = il.DefineLabel();
+                    il.EmitIcAddr(locIcs!, icIdx);
+                    il.Emit(OpCodes.Stloc, locIc!);
+                    il.EmitRegAddr(locR0, objReg);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
+                    il.Emit(OpCodes.Bne_Un, lblSlow);
+                    il.EmitRegAddr(locR0, objReg);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+                    il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
+                    il.Emit(OpCodes.Stloc, locJsObj);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+                    il.Emit(OpCodes.Ldloc, locIc!);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+                    il.Emit(OpCodes.Bne_Un, lblSlow);
+                    il.Emit(OpCodes.Ldloc, locIc!);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+                    il.EmitInt(IcKind.AddTransition);
+                    il.Emit(OpCodes.Bne_Un, lblSlow);
+                    il.Emit(OpCodes.Ldloc, locIc!);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Vm_ProtoEpoch);
+                    il.Emit(OpCodes.Bne_Un, lblSlow);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
+                    il.Emit(OpCodes.Brfalse, lblSlow);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsObject_IsPrototypeObject);
+                    il.Emit(OpCodes.Brtrue, lblSlow);
+                    il.Emit(OpCodes.Ldloc, locIc!);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+                    il.Emit(OpCodes.Stloc, locInt);
+                    var lblHasRoom = il.DefineLabel();
+                    il.Emit(OpCodes.Ldloc, locInt);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+                    il.Emit(OpCodes.Ldlen);
+                    il.Emit(OpCodes.Conv_I4);
+                    il.Emit(OpCodes.Blt, lblHasRoom);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldloc, locInt);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitGrowSlots);
+                    il.MarkLabel(lblHasRoom);
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+                    il.Emit(OpCodes.Ldloc, locInt);
+                    il.Emit(OpCodes.Ldelema, typeof(JsValue));
+                    if (IsNumericWeb(vw)) { EmitLoadWebAsDouble(vw); il.EmitStoreNumberToAddr(); }
+                    else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+                    il.Emit(OpCodes.Ldloc, locJsObj);
+                    il.Emit(OpCodes.Ldloc, locIc!);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+                    il.Emit(OpCodes.Call, IlMeta.Unsafe_AsShape);
+                    il.Emit(OpCodes.Stfld, IlMeta.JsObject_Shape);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, IlMeta.Vm_Realm);
+                    il.Emit(OpCodes.Call, IlMeta.Realm_ChargeProperty);
+                    il.Emit(OpCodes.Br, lblDone);
+
+                    il.MarkLabel(lblSlow);
+                    MaterializeWebToMemory(vw);
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.EmitRegAddr(locR0, objReg);
                     il.EmitConstAddr(locK!, propConst);
                     il.EmitRegAddr(locR0, valReg);
-                    il.EmitIcAddr(locIcs!, icIdx);
+                    il.Emit(OpCodes.Ldloc, locIc!);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitDefineFieldK);
+                    il.MarkLabel(lblDone);
                     break;
                 }
 
@@ -2016,11 +2771,11 @@ internal static class OptimizingJitCompiler
                     for (int i = 0; i < count; i++)
                     {
                         int vr = valStart + i;
+                        int vw = U(pc, vr);
                         il.Emit(OpCodes.Ldloc, locArrItems);
                         il.EmitInt(i);
                         il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                        if (kinds[vr] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[vr]!); il.EmitStoreNumberToAddr(); }
-                        else if (kinds[vr] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[vr]!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
+                        if (IsNumericWeb(vw)) { EmitLoadWebAsDouble(vw); il.EmitStoreNumberToAddr(); }
                         else { il.EmitRegAddr(locR0, vr); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
                     }
                     il.EmitSetPc(pc + 1);
@@ -2040,7 +2795,7 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Br, lblDone);
 
                     il.MarkLabel(lblSlow);
-                    for (int i = 0; i < count; i++) MaterializeRegToMemory(valStart + i);
+                    for (int i = 0; i < count; i++) MaterializeWebToMemory(U(pc, valStart + i));
                     il.EmitSetPc(pc + 1);
                     il.EmitRegAddr(locR0, dstReg);
                     il.Emit(OpCodes.Ldarg_0);
@@ -2065,39 +2820,45 @@ internal static class OptimizingJitCompiler
                     break;
 
                 case Op.ArrayPush:
-                    MaterializeRegToMemory(code[pc + 2]);
+                {
+                    int arrReg = code[pc + 1], valReg = code[pc + 2];
+                    MaterializeWebToMemory(U(pc, valReg));
                     il.EmitSetPc(pc + 1);
-                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.EmitRegAddr(locR0, arrReg);
                     il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
                     il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsArray);
-                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.EmitRegAddr(locR0, valReg);
                     il.Emit(OpCodes.Ldobj, typeof(JsValue));
                     il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
                     break;
+                }
 
-                // -------------------------------------------------- CALLS, FAST-CALLS & MATH INTRINSICS
+                // -------------------------------------------------- CALLS, FAST-CALLS & INTRINSICS
                 case Op.Call:
                 {
                     int dstReg = code[pc + 1], fnReg = code[pc + 2], thisReg = code[pc + 3], argStart = code[pc + 4], argc = code[pc + 5];
                     string? knownProp = thisReg >= 0 ? regKnownPropName[fnReg] : null;
-                    EmitCallTier2(il, pc, dstReg, fnReg, thisReg, argStart, argc, knownProp, options, kinds, unboxed,
-                        locR0, locClosure, locBuiltin, locJsArr, locArrItems, locInt, locJsVal, locDbl, MaterializeRegToMemory, EmitLoadAsDouble, EmitStoreBoxedResultIntoDst);
+                    EmitCallTier2(il, pc, a, dstWeb: D(pc, dstReg), dstReg, fnReg, thisReg, argStart, argc, knownProp,
+                        options, hasHandlers, lblLocalUnwind, kinds, unboxed, fastCallLocals,
+                        locR0, locClosure, locBuiltin, locJsArr, locArrItems, locInt, locInt2, locBool, locJsVal, locJsVal2, locDbl,
+                        MaterializeWebToMemory, EmitLoadWebAsDouble, EmitStoreBoxedResultIntoDst, EmitStoreDoubleIntoDst);
                     break;
                 }
 
                 case Op.CallMethod:
                 {
                     int dstReg = code[pc + 1], objReg = code[pc + 2], propConst = code[pc + 3], icIdx = code[pc + 4], argStart = code[pc + 5], argc = code[pc + 6];
-                    EmitCallMethodTier2(il, pc, dstReg, objReg, propConst, icIdx, argStart, argc, t.Constants[propConst].AsStringUnchecked,
-                        options, kinds, unboxed, locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locClosure, locBuiltin, locInt, locJsVal, locDbl, locDbl2,
-                        MaterializeRegToMemory, EmitLoadAsDouble, EmitStoreBoxedResultIntoDst);
+                    EmitCallMethodTier2(il, pc, a, dstWeb: D(pc, dstReg), dstReg, objReg, propConst, icIdx, argStart, argc,
+                        t.Constants[propConst].AsStringUnchecked, options, hasHandlers, lblLocalUnwind, kinds, unboxed,
+                        locR0, locIcs!, locIc!, locK!, locJsObj, locJsArr, locArrItems, locClosure, locBuiltin, locInt, locInt2, locBool, locJsVal, locJsVal2, locDbl,
+                        MaterializeWebToMemory, EmitLoadWebAsDouble, EmitStoreBoxedResultIntoDst, EmitStoreDoubleIntoDst);
                     break;
                 }
 
                 case Op.New:
                 {
                     int dstReg = code[pc + 1], fnReg = code[pc + 2], argStart = code[pc + 3], argc = code[pc + 4];
-                    for (int i = 0; i < argc; i++) MaterializeRegToMemory(argStart + i);
+                    for (int i = 0; i < argc; i++) MaterializeWebToMemory(U(pc, argStart + i));
                     il.EmitSetPc(pc + 1);
                     il.EmitRegAddr(locR0, dstReg);
                     il.Emit(OpCodes.Ldarg_0);
@@ -2114,7 +2875,7 @@ internal static class OptimizingJitCompiler
                 case Op.SuperCall:
                 {
                     int dstReg = code[pc + 1], argStart = code[pc + 2], argc = code[pc + 3];
-                    for (int i = 0; i < argc; i++) MaterializeRegToMemory(argStart + i);
+                    for (int i = 0; i < argc; i++) MaterializeWebToMemory(U(pc, argStart + i));
                     il.EmitSetPc(pc + 1);
                     il.EmitRegAddr(locR0, dstReg);
                     il.Emit(OpCodes.Ldarg_0);
@@ -2127,6 +2888,7 @@ internal static class OptimizingJitCompiler
                 }
 
                 case Op.SuperBind:
+                    MaterializeWebToMemory(U(pc, code[pc + 1]));
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldarg_1);
@@ -2139,12 +2901,12 @@ internal static class OptimizingJitCompiler
                 case Op.TailCallMethod:
                 case Op.TailCallSpread:
                 case Op.TailCallEval:
-                    foreach (int r in promotedRegs) MaterializeRegToMemory(r);
+                    foreach (int w in a.GetLivePromotedWebs(pc)) MaterializeWebToMemory(w);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldarg_1);
                     il.EmitInt(pc);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitTailCall);
-                    il.Emit(OpCodes.Ret);
+                    EmitReturnFromStack();
                     break;
 
                 case Op.Closure:
@@ -2157,9 +2919,34 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Stobj, typeof(JsValue));
                     break;
 
+                case Op.DelProp:
+                    MaterializeWebToMemory(U(pc, code[pc + 2]));
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.Emit(OpCodes.Ldstr, t.Constants[code[pc + 3]].AsStringUnchecked);
+                    il.Emit(isStrict ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitDelProp);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
+                case Op.DelElem:
+                    MaterializeWebToMemory(U(pc, code[pc + 2]));
+                    MaterializeWebToMemory(U(pc, code[pc + 3]));
+                    il.EmitSetPc(pc + 1);
+                    il.EmitRegAddr(locR0, code[pc + 1]);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.EmitRegAddr(locR0, code[pc + 2]);
+                    il.EmitRegAddr(locR0, code[pc + 3]);
+                    il.Emit(isStrict ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitDelElem);
+                    il.Emit(OpCodes.Stobj, typeof(JsValue));
+                    break;
+
                 case Op.PrivateGet:
                 {
-                    int dst = code[pc + 1], objReg = code[pc + 2], nameReg = code[pc + 3];
+                    int dstReg = code[pc + 1], objReg = code[pc + 2], nameReg = code[pc + 3];
                     var lblDone = il.DefineLabel();
                     il.Emit(OpCodes.Ldarg_0);
                     il.EmitRegAddr(locR0, objReg);
@@ -2178,14 +2965,14 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitPrivateGet);
                     il.Emit(OpCodes.Stloc, locJsVal);
                     il.MarkLabel(lblDone);
-                    EmitStoreBoxedResultIntoDst(pc, dst, locJsVal);
+                    EmitStoreBoxedResultIntoDst(pc, D(pc, dstReg), dstReg, locJsVal);
                     break;
                 }
 
                 case Op.PrivateSet:
                 {
                     int objReg = code[pc + 1], nameReg = code[pc + 2], valReg = code[pc + 3];
-                    MaterializeRegToMemory(valReg);
+                    MaterializeWebToMemory(U(pc, valReg));
                     var lblDone = il.DefineLabel();
                     il.Emit(OpCodes.Ldarg_0);
                     il.EmitRegAddr(locR0, objReg);
@@ -2208,7 +2995,7 @@ internal static class OptimizingJitCompiler
                 }
 
                 case Op.PrivateDefine:
-                    MaterializeRegToMemory(code[pc + 3]);
+                    MaterializeWebToMemory(U(pc, code[pc + 3]));
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.EmitRegAddr(locR0, code[pc + 1]);
@@ -2222,6 +3009,7 @@ internal static class OptimizingJitCompiler
                 case Op.IterNext:
                 {
                     int dstReg = code[pc + 1], itReg = code[pc + 2], doneTarget = code[pc + 3];
+                    int dw = D(pc, dstReg);
                     var lblSlow = il.DefineLabel();
                     var lblNext = il.DefineLabel();
                     il.EmitRegAddr(locR0, itReg);
@@ -2283,7 +3071,7 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Add);
                     il.Emit(OpCodes.Conv_U8);
                     il.Emit(OpCodes.Stfld, IlMeta.JsValue_Bits);
-                    EmitStoreBoxedResultIntoDst(pc, dstReg, locJsVal);
+                    EmitStoreBoxedResultIntoDst(pc, dw, dstReg, locJsVal);
                     il.Emit(OpCodes.Br, lblNext);
 
                     il.MarkLabel(lblSlow);
@@ -2294,12 +3082,12 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitIterNext);
                     il.EmitInt(doneTarget);
                     il.Emit(OpCodes.Beq, labels[doneTarget]);
-                    if (kinds[dstReg] <= RegKind.Double)
+                    if (kinds[dw] <= RegKind.Double)
                     {
                         il.EmitRegAddr(locR0, dstReg);
                         il.Emit(OpCodes.Ldobj, typeof(JsValue));
                         il.Emit(OpCodes.Stloc, locJsVal);
-                        EmitStoreBoxedResultIntoDst(pc, dstReg, locJsVal);
+                        EmitStoreBoxedResultIntoDst(pc, dw, dstReg, locJsVal);
                     }
                     il.MarkLabel(lblNext);
                     break;
@@ -2319,27 +3107,54 @@ internal static class OptimizingJitCompiler
                 }
 
                 case Op.DestructArray:
+                {
+                    int srcReg = code[pc + 1], dstStart = code[pc + 2], count = code[pc + 3];
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldarg_1);
-                    il.EmitRegAddr(locR0, code[pc + 1]);
-                    il.EmitInt(code[pc + 2]);
-                    il.EmitInt(code[pc + 3]);
+                    il.EmitRegAddr(locR0, srcReg);
+                    il.EmitInt(dstStart);
+                    il.EmitInt(count);
                     il.Emit(OpCodes.Call, IlMeta.Vm_JitDestructArray);
+
+                    // Unbox any promoted destination webs (r0[dstStart..dstStart+count-1] already has the boxed values!)
+                    bool anyPromoted = false;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (kinds[D(pc, dstStart + i)] <= RegKind.Double) { anyPromoted = true; break; }
+                    }
+                    if (anyPromoted)
+                    {
+                        var skip = new HashSet<int>(count);
+                        for (int i = 0; i < count; i++) skip.Add(D(pc, dstStart + i));
+                        var lblDestructDeopt = il.DefineLabel();
+                        customDeoptStubs.Add((lblDestructDeopt, pc + len, skip));
+                        for (int i = 0; i < count; i++)
+                        {
+                            int r = dstStart + i;
+                            int dw = D(pc, r);
+                            if (kinds[dw] == RegKind.Double)
+                                EmitUnboxDoubleGuard(il, locR0, r, unboxed[dw]!, lblDestructDeopt);
+                            else if (kinds[dw] == RegKind.Int32)
+                                EmitUnboxInt32Guard(il, locR0, r, unboxed[dw]!, locDbl, locInt, lblDestructDeopt);
+                        }
+                    }
                     break;
+                }
 
                 case Op.Ret:
                 {
                     int retReg = code[pc + 1];
-                    if (kinds[retReg] == RegKind.Int32)
+                    int rw = U(pc, retReg);
+                    if (IsInt32Web(rw, out int cv, out bool isConst))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[retReg]!);
-                        il.Emit(OpCodes.Conv_R8);
+                        if (isConst) il.Emit(OpCodes.Ldc_R8, (double)cv);
+                        else { il.Emit(OpCodes.Ldloc, unboxed[rw]!); il.Emit(OpCodes.Conv_R8); }
                         il.Emit(OpCodes.Newobj, IlMeta.JsValue_CtorDouble);
                     }
-                    else if (kinds[retReg] == RegKind.Double)
+                    else if (IsNumericWeb(rw))
                     {
-                        il.Emit(OpCodes.Ldloc, unboxed[retReg]!);
+                        EmitLoadWebAsDouble(rw);
                         il.Emit(OpCodes.Newobj, IlMeta.JsValue_CtorDouble);
                     }
                     else
@@ -2347,7 +3162,7 @@ internal static class OptimizingJitCompiler
                         il.EmitRegAddr(locR0, retReg);
                         il.Emit(OpCodes.Ldobj, typeof(JsValue));
                     }
-                    il.Emit(OpCodes.Ret);
+                    EmitReturnFromStack();
                     break;
                 }
 
@@ -2356,21 +3171,31 @@ internal static class OptimizingJitCompiler
                     il.Emit(OpCodes.Ldloca, locJsVal);
                     il.Emit(OpCodes.Initobj, typeof(JsValue));
                     il.Emit(OpCodes.Ldloc, locJsVal);
-                    il.Emit(OpCodes.Ret);
+                    EmitReturnFromStack();
                     break;
 
                 case Op.Throw:
-                    MaterializeRegToMemory(code[pc + 1]);
+                    MaterializeWebToMemory(U(pc, code[pc + 1]));
                     il.EmitSetPc(pc + 1);
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.EmitRegAddr(locR0, code[pc + 1]);
-                    il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                    il.Emit(OpCodes.Call, IlMeta.Vm_JitReturnThrow);
-                    il.Emit(OpCodes.Ret);
+                    if (hasHandlers)
+                    {
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
+                        il.Emit(OpCodes.Stloc, locJsVal);
+                        il.Emit(OpCodes.Br, lblLocalUnwind);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.EmitRegAddr(locR0, code[pc + 1]);
+                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
+                        il.Emit(OpCodes.Call, IlMeta.Vm_JitReturnThrow);
+                        il.Emit(OpCodes.Ret);
+                    }
                     break;
 
                 case Op.ToPropertyKey:
-                    MaterializeRegToMemory(code[pc + 2]);
+                    MaterializeWebToMemory(U(pc, code[pc + 2]));
                     il.EmitSetPc(pc + 1);
                     il.EmitRegAddr(locR0, code[pc + 1]);
                     il.Emit(OpCodes.Ldarg_0);
@@ -2380,7 +3205,7 @@ internal static class OptimizingJitCompiler
                     break;
 
                 case Op.ToPropertyKeyChk:
-                    MaterializeRegToMemory(code[pc + 3]);
+                    MaterializeWebToMemory(U(pc, code[pc + 3]));
                     il.EmitSetPc(pc + 1);
                     il.EmitRegAddr(locR0, code[pc + 1]);
                     il.Emit(OpCodes.Ldarg_0);
@@ -2392,19 +3217,8 @@ internal static class OptimizingJitCompiler
 
                 default:
                 {
-                    // Materialize any promoted operand registers before calling Vm.JitRareOp
-                    var opKinds = OpInfo.Operands(op);
-                    for (int i = 0; i < opKinds.Length; i++)
-                    {
-                        int v = code[pc + 1 + i];
-                        if ((opKinds[i] == OperandKind.Reg || (opKinds[i] == OperandKind.OptReg && v >= 0)) && (uint)v < (uint)regCount)
-                            MaterializeRegToMemory(v);
-                        else if (opKinds[i] == OperandKind.Count && v > 0)
-                        {
-                            int start = code[pc + i];
-                            for (int j = 0; j < v && start + j < regCount; j++) MaterializeRegToMemory(start + j);
-                        }
-                    }
+                    foreach (int w in a.GetLivePromotedWebs(pc))
+                        MaterializeWebToMemory(w);
                     il.EmitSetPc(pc + 1);
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldarg_1);
@@ -2427,99 +3241,308 @@ internal static class OptimizingJitCompiler
             pc += len;
         }
 
-        // ---- Deoptimization epilogue: spill all promoted unboxed locals back into r0[], set f.Pc, resume in interpreter!
-        il.MarkLabel(lblDeopt);
-        foreach (int r in promotedRegs) MaterializeRegToMemory(r);
+        // ---- Cold Live-Only Deoptimization Stubs (zero dead-web clobbering, minimal CPU register lifetimes!)
+        foreach (var (deoptPc, stubLbl) in deoptStubs)
+        {
+            il.MarkLabel(stubLbl);
+            foreach (int w in a.GetLivePromotedWebs(deoptPc))
+                MaterializeWebToMemory(w);
+            il.EmitInt(deoptPc);
+            il.Emit(OpCodes.Stloc, locDeoptPc);
+            il.Emit(OpCodes.Br, lblDeoptCommon);
+        }
+
+        foreach (var ((nextPc, dstWeb, dstReg), stubLbl) in deoptWithValStubs)
+        {
+            il.MarkLabel(stubLbl);
+            foreach (int w in a.GetLivePromotedWebs(nextPc))
+            {
+                if (w != dstWeb) MaterializeWebToMemory(w);
+            }
+            il.EmitRegAddr(locR0, dstReg);
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+            il.EmitInt(nextPc);
+            il.Emit(OpCodes.Stloc, locDeoptPc);
+            il.Emit(OpCodes.Br, lblDeoptCommon);
+        }
+
+        foreach (var (stubLbl, nextPc, skipWebs) in customDeoptStubs)
+        {
+            il.MarkLabel(stubLbl);
+            foreach (int w in a.GetLivePromotedWebs(nextPc))
+            {
+                if (!skipWebs.Contains(w)) MaterializeWebToMemory(w);
+            }
+            il.EmitInt(nextPc);
+            il.Emit(OpCodes.Stloc, locDeoptPc);
+            il.Emit(OpCodes.Br, lblDeoptCommon);
+        }
+
+        il.MarkLabel(lblDeoptCommon);
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldloc, locDeoptPc);
         il.Emit(OpCodes.Stfld, IlMeta.Frame_Pc);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitDeoptResume);
-        il.Emit(OpCodes.Ret);
 
-        // ---- Deoptimization with boxed result value: spill all promoted locals FIRST, then overwrite r0[locDeoptReg] with locJsVal!
-        il.MarkLabel(lblDeoptWithVal);
-        foreach (int r in promotedRegs) MaterializeRegToMemory(r);
-        il.Emit(OpCodes.Ldloc, locR0);
-        il.Emit(OpCodes.Ldloc, locDeoptReg);
-        il.Emit(OpCodes.Call, IlMeta.Unsafe_AddJsValue);
-        il.Emit(OpCodes.Ldloca, locJsVal);
-        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Ldloc, locDeoptPc);
-        il.Emit(OpCodes.Stfld, IlMeta.Frame_Pc);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitDeoptResume);
-        il.Emit(OpCodes.Ret);
-
-        // ---- Entry/OSR deopt (before any promoted local was modified, r0[] is already intact!)
         il.MarkLabel(lblDeoptNoSpill);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitDeoptResume);
-        il.Emit(OpCodes.Ret);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Leave, lblDeoptOutsideTry);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitDeoptResume);
+            il.Emit(OpCodes.Ret);
+        }
+
+        il.MarkLabel(lblResumeNoDeopt);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Leave, lblResumeOutsideTry);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitResumeInInterpreter);
+            il.Emit(OpCodes.Ret);
+        }
+
+        // ---- Zero-CLR-exception local unwind + catch block when function has try/catch/finally or for..of handlers
+        if (hasHandlers)
+        {
+            il.MarkLabel(lblLocalUnwind);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, locJsVal);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitMatchLocalHandler);
+            il.Emit(OpCodes.Stloc, locHandlerPc!);
+            var lblEscape = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, locHandlerPc!);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Blt, lblEscape);
+            il.EmitInt(-1);
+            il.Emit(OpCodes.Stloc, locHandlerPc!);
+            foreach (int ht in handlerTargets!)
+            {
+                // Re-read f.Pc set by Vm_JitMatchLocalHandler
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldfld, IlMeta.Frame_Pc);
+                il.EmitInt(ht);
+                il.Emit(OpCodes.Beq, labels[ht]);
+            }
+            il.MarkLabel(lblEscape);
+            il.EmitInt(-1);
+            il.Emit(OpCodes.Stloc, locHandlerPc!);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locJsVal);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitReturnThrow);
+            il.Emit(OpCodes.Stloc, locRet!);
+            il.Emit(OpCodes.Leave, lblExitReturn);
+
+            il.BeginCatchBlock(typeof(JsThrowException));
+            il.Emit(OpCodes.Stloc, locObj);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locMySp!);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitPopFramesAbove);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.Emit(OpCodes.Castclass, typeof(JsThrowException));
+            il.Emit(OpCodes.Ldfld, IlMeta.JsThrowException_Value);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitMatchLocalHandler);
+            il.Emit(OpCodes.Stloc, locHandlerPc!);
+            var lblHandled = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, locHandlerPc!);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Bge, lblHandled);
+            il.Emit(OpCodes.Rethrow);
+            il.MarkLabel(lblHandled);
+            il.Emit(OpCodes.Leave, lblAfterCatch);
+            il.EndExceptionBlock();
+
+            il.MarkLabel(lblAfterCatch);
+            il.Emit(OpCodes.Br, lblTryTop);
+
+            il.MarkLabel(lblDeoptOutsideTry);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitDeoptResume);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblResumeOutsideTry);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitResumeInInterpreter);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblExitReturn);
+            il.Emit(OpCodes.Ldloc, locRet!);
+            il.Emit(OpCodes.Ret);
+        }
 
         return dm.CreateDelegate<JsJitEntry>();
     }
 
-    private static JsJitEntry CompileFastCallEntryWrapper(FunctionTemplate t, Delegate fastCall)
+    private static JsJitEntry CompileFastCallEntryWrapper(FunctionTemplate t, BytecodeAnalysis a, Delegate fastCall)
     {
+        byte mask = a.FastCallUsedParamMask;
+        bool u0 = (mask & 1) != 0, u1 = (mask & 2) != 0, u2 = (mask & 4) != 0, u3 = (mask & 8) != 0;
+        bool canBailout = a.FastCallCanBailout;
+
         if (fastCall is JsJitFastB1 fb1)
         {
             return (vm, f) =>
             {
                 if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
                 ref readonly var a0 = ref f.Regs[f.Base];
-                if (!a0.IsNumber) return vm.JitDeoptResume(f);
-                return JsValue.FromBool(fb1(vm, f.Callee, JsValue.LoadNumber(a0), vm.JitFastCallBudget()));
+                if (u0 && !a0.IsNumber) return vm.JitDeoptResume(f);
+                return JsValue.FromBool(fb1(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, vm.JitFastCallBudget()));
             };
         }
-        int pCount = t.ParamCount;
-        // Thin closure wrapper that guards numeric params and calls the compiled FastCall delegate directly!
-        return pCount switch
+        if (fastCall is JsJitFastB2 fb2)
         {
-            0 => (vm, f) =>
-            {
-                if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
-                try { return new JsValue(((JsJitFastD0)fastCall)(vm, f.Callee, vm.JitFastCallBudget())); }
-                catch (JitFastCallBailoutException b) { return b.Value; }
-            },
-            1 => (vm, f) =>
-            {
-                if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
-                ref readonly var a0 = ref f.Regs[f.Base];
-                if (!a0.IsNumber) return vm.JitDeoptResume(f);
-                try { return new JsValue(((JsJitFastD1)fastCall)(vm, f.Callee, JsValue.LoadNumber(a0), vm.JitFastCallBudget())); }
-                catch (JitFastCallBailoutException b) { return b.Value; }
-            },
-            2 => (vm, f) =>
+            return (vm, f) =>
             {
                 if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
                 var regs = f.Regs; int b = f.Base;
                 ref readonly var a0 = ref regs[b];
                 ref readonly var a1 = ref regs[b + 1];
-                if (!a0.IsNumber || !a1.IsNumber) return vm.JitDeoptResume(f);
-                try { return new JsValue(((JsJitFastD2)fastCall)(vm, f.Callee, JsValue.LoadNumber(a0), JsValue.LoadNumber(a1), vm.JitFastCallBudget())); }
-                catch (JitFastCallBailoutException ex) { return ex.Value; }
-            },
-            _ => (vm, f) =>
+                if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber)) return vm.JitDeoptResume(f);
+                return JsValue.FromBool(fb2(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, vm.JitFastCallBudget()));
+            };
+        }
+        switch (t.ParamCount)
+        {
+            case 0:
             {
-                if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
-                var regs = f.Regs; int b = f.Base;
-                ref readonly var a0 = ref regs[b];
-                ref readonly var a1 = ref regs[b + 1];
-                ref readonly var a2 = ref regs[b + 2];
-                if (!a0.IsNumber || !a1.IsNumber || !a2.IsNumber) return vm.JitDeoptResume(f);
-                try { return new JsValue(((JsJitFastD3)fastCall)(vm, f.Callee, JsValue.LoadNumber(a0), JsValue.LoadNumber(a1), JsValue.LoadNumber(a2), vm.JitFastCallBudget())); }
-                catch (JitFastCallBailoutException ex) { return ex.Value; }
-            },
-        };
+                var fd0 = (JsJitFastD0)fastCall;
+                if (!canBailout)
+                {
+                    return (vm, f) => f.Pc != 0
+                        ? vm.JitResumeInInterpreter(f)
+                        : new JsValue(fd0(vm, f.Callee, vm.JitFastCallBudget()));
+                }
+                return (vm, f) =>
+                {
+                    if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                    try { return new JsValue(fd0(vm, f.Callee, vm.JitFastCallBudget())); }
+                    catch (JitFastCallBailoutException b) { return b.Value; }
+                };
+            }
+            case 1:
+            {
+                var fd1 = (JsJitFastD1)fastCall;
+                if (!canBailout)
+                {
+                    return (vm, f) =>
+                    {
+                        if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                        ref readonly var a0 = ref f.Regs[f.Base];
+                        if (u0 && !a0.IsNumber) return vm.JitDeoptResume(f);
+                        return new JsValue(fd1(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, vm.JitFastCallBudget()));
+                    };
+                }
+                return (vm, f) =>
+                {
+                    if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                    ref readonly var a0 = ref f.Regs[f.Base];
+                    if (u0 && !a0.IsNumber) return vm.JitDeoptResume(f);
+                    try { return new JsValue(fd1(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, vm.JitFastCallBudget())); }
+                    catch (JitFastCallBailoutException b) { return b.Value; }
+                };
+            }
+            case 2:
+            {
+                var fd2 = (JsJitFastD2)fastCall;
+                if (!canBailout)
+                {
+                    return (vm, f) =>
+                    {
+                        if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                        var regs = f.Regs; int b = f.Base;
+                        ref readonly var a0 = ref regs[b];
+                        ref readonly var a1 = ref regs[b + 1];
+                        if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber)) return vm.JitDeoptResume(f);
+                        return new JsValue(fd2(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, vm.JitFastCallBudget()));
+                    };
+                }
+                return (vm, f) =>
+                {
+                    if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                    var regs = f.Regs; int b = f.Base;
+                    ref readonly var a0 = ref regs[b];
+                    ref readonly var a1 = ref regs[b + 1];
+                    if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber)) return vm.JitDeoptResume(f);
+                    try { return new JsValue(fd2(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, vm.JitFastCallBudget())); }
+                    catch (JitFastCallBailoutException ex) { return ex.Value; }
+                };
+            }
+            case 3:
+            {
+                var fd3 = (JsJitFastD3)fastCall;
+                if (!canBailout)
+                {
+                    return (vm, f) =>
+                    {
+                        if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                        var regs = f.Regs; int b = f.Base;
+                        ref readonly var a0 = ref regs[b];
+                        ref readonly var a1 = ref regs[b + 1];
+                        ref readonly var a2 = ref regs[b + 2];
+                        if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber) || (u2 && !a2.IsNumber)) return vm.JitDeoptResume(f);
+                        return new JsValue(fd3(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, u2 ? JsValue.LoadNumber(a2) : 0.0, vm.JitFastCallBudget()));
+                    };
+                }
+                return (vm, f) =>
+                {
+                    if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                    var regs = f.Regs; int b = f.Base;
+                    ref readonly var a0 = ref regs[b];
+                    ref readonly var a1 = ref regs[b + 1];
+                    ref readonly var a2 = ref regs[b + 2];
+                    if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber) || (u2 && !a2.IsNumber)) return vm.JitDeoptResume(f);
+                    try { return new JsValue(fd3(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, u2 ? JsValue.LoadNumber(a2) : 0.0, vm.JitFastCallBudget())); }
+                    catch (JitFastCallBailoutException ex) { return ex.Value; }
+                };
+            }
+            default:
+            {
+                var fd4 = (JsJitFastD4)fastCall;
+                if (!canBailout)
+                {
+                    return (vm, f) =>
+                    {
+                        if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                        var regs = f.Regs; int b = f.Base;
+                        ref readonly var a0 = ref regs[b];
+                        ref readonly var a1 = ref regs[b + 1];
+                        ref readonly var a2 = ref regs[b + 2];
+                        ref readonly var a3 = ref regs[b + 3];
+                        if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber) || (u2 && !a2.IsNumber) || (u3 && !a3.IsNumber)) return vm.JitDeoptResume(f);
+                        return new JsValue(fd4(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, u2 ? JsValue.LoadNumber(a2) : 0.0, u3 ? JsValue.LoadNumber(a3) : 0.0, vm.JitFastCallBudget()));
+                    };
+                }
+                return (vm, f) =>
+                {
+                    if (f.Pc != 0) return vm.JitResumeInInterpreter(f);
+                    var regs = f.Regs; int b = f.Base;
+                    ref readonly var a0 = ref regs[b];
+                    ref readonly var a1 = ref regs[b + 1];
+                    ref readonly var a2 = ref regs[b + 2];
+                    ref readonly var a3 = ref regs[b + 3];
+                    if ((u0 && !a0.IsNumber) || (u1 && !a1.IsNumber) || (u2 && !a2.IsNumber) || (u3 && !a3.IsNumber)) return vm.JitDeoptResume(f);
+                    try { return new JsValue(fd4(vm, f.Callee, u0 ? JsValue.LoadNumber(a0) : 0.0, u1 ? JsValue.LoadNumber(a1) : 0.0, u2 ? JsValue.LoadNumber(a2) : 0.0, u3 ? JsValue.LoadNumber(a3) : 0.0, vm.JitFastCallBudget())); }
+                    catch (JitFastCallBailoutException ex) { return ex.Value; }
+                };
+            }
+        }
     }
 
     // =========================================================================
-    // 3. Tier 2 Specialized Emitters (Guards, Unboxed Properties, Arrays, Calls, Intrinsics)
+    // 3. Tier 2 Specialized Emitters
     // =========================================================================
 
     private static void EmitUnboxDoubleGuard(ILGenerator il, LocalBuilder locR0, int reg, LocalBuilder dstLocal, Label lblDeopt)
@@ -2684,14 +3707,20 @@ internal static class OptimizingJitCompiler
         il.MarkLabel(lblDone);
     }
 
-    private static void EmitGetPropTier2(ILGenerator il, int pc, int dstReg, int objReg, int propConst, int icIdx,
-        RegKind dstKind, LocalBuilder? dstUnboxed, LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
-        LocalBuilder locJsObj, LocalBuilder locObj, LocalBuilder locJsVal, Action<int, int, LocalBuilder> emitStoreDst)
+    private static void EmitGetPropTier2(
+        ILGenerator il, int pc, int dstWeb, int dstReg, int objReg, int propConst, int icIdx,
+        RegKind dstKind, LocalBuilder? dstUnboxed, bool hasHandlers, Label lblLocalUnwind,
+        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
+        LocalBuilder locJsObj, LocalBuilder locObj, LocalBuilder locJsVal,
+        Action<int, int, int, LocalBuilder> emitStoreDst)
     {
         var lblNotObj = il.DefineLabel();
         var lblShapeMiss = il.DefineLabel();
         var lblCheckProto = il.DefineLabel();
+        var lblCheckNotFound = il.DefineLabel();
         var lblCheckGetter = il.DefineLabel();
+        var lblCheckOwnGetter = il.DefineLabel();
+        var lblInvokeGetter = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblHaveVal = il.DefineLabel();
         var lblDone = il.DefineLabel();
@@ -2751,7 +3780,7 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
         il.EmitInt(IcKind.ProtoData);
-        il.Emit(OpCodes.Bne_Un, lblCheckGetter);
+        il.Emit(OpCodes.Bne_Un, lblCheckNotFound);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
         il.Emit(OpCodes.Ldarg_0);
@@ -2771,12 +3800,27 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Beq, lblSlow);
         il.Emit(OpCodes.Br, lblHaveVal);
 
+        // NotFound
+        il.MarkLabel(lblCheckNotFound);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.NotFound);
+        il.Emit(OpCodes.Bne_Un, lblCheckGetter);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, IlMeta.Vm_ProtoEpoch);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Initobj, typeof(JsValue));
+        il.Emit(OpCodes.Br, lblHaveVal);
+
         // ProtoGetter
         il.MarkLabel(lblCheckGetter);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
         il.EmitInt(IcKind.ProtoGetter);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckOwnGetter);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
         il.Emit(OpCodes.Ldarg_0);
@@ -2794,14 +3838,48 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Stloc, locObj);
         il.Emit(OpCodes.Brfalse, lblSlow);
+        il.Emit(OpCodes.Br, lblInvokeGetter);
+
+        // OwnGetter
+        il.MarkLabel(lblCheckOwnGetter);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.OwnGetter);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Isinst, typeof(Accessor));
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblSlow);
+
+        il.MarkLabel(lblInvokeGetter);
         il.EmitSetPc(pc + 1);
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldloc, locObj);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsAccessor);
         il.EmitRegAddr(locR0, objReg);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallCachedGetter);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitCallCachedGetterNoThrow : IlMeta.Vm_JitCallCachedGetter);
         il.Emit(OpCodes.Stloc, locJsVal);
-        il.Emit(OpCodes.Br, lblHaveVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
+        else
+        {
+            il.Emit(OpCodes.Br, lblHaveVal);
+        }
 
         // Shape miss -> ArrayLength direct unboxed!
         il.MarkLabel(lblShapeMiss);
@@ -2829,9 +3907,9 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsArray);
             il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
             il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, dstUnboxed!);
             il.Emit(OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Blt, lblSlow); // > int.MaxValue
-            il.Emit(OpCodes.Stloc, dstUnboxed!);
             il.Emit(OpCodes.Br, lblDone);
         }
         else
@@ -2882,7 +3960,7 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Br, lblDone);
         }
 
-        // StringProtoData (e.g. `a.charCodeAt` in GetProp + Call!)
+        // StringProtoData
         il.MarkLabel(lblCheckStrProto);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
@@ -2921,19 +3999,30 @@ internal static class OptimizingJitCompiler
         il.EmitRegAddr(locR0, objReg);
         il.EmitConstAddr(locK, propConst);
         il.Emit(OpCodes.Ldloc, locIc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitGetPropSlow);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitGetPropSlowNoThrow : IlMeta.Vm_JitGetPropSlow);
         il.Emit(OpCodes.Stloc, locJsVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
 
-        // Store locJsVal into dstReg (with unbox guard if promoted)
         il.MarkLabel(lblHaveVal);
-        emitStoreDst(pc, dstReg, locJsVal);
+        emitStoreDst(pc, dstWeb, dstReg, locJsVal);
 
         il.MarkLabel(lblDone);
     }
 
-    private static void EmitSetPropTier2(ILGenerator il, int pc, int objReg, int propConst, int valReg, int icIdx, bool strict,
+    private static void EmitSetPropTier2(
+        ILGenerator il, int pc, int objReg, int propConst, int valWeb, int valReg, int icIdx, bool strict,
         RegKind valKind, LocalBuilder? valUnboxed, LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
-        LocalBuilder locJsObj, LocalBuilder locInt, Action<int> materialize)
+        LocalBuilder locJsObj, LocalBuilder locInt, Action<int> materializeWeb)
     {
         var lblCheckAdd = il.DefineLabel();
         var lblSlow = il.DefineLabel();
@@ -2963,7 +4052,6 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
         il.Emit(OpCodes.Bne_Un, lblSlow);
 
-        // OwnData fast store (ZERO write barrier for unboxed number!)
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
         il.EmitInt(IcKind.OwnData);
@@ -2976,7 +4064,6 @@ internal static class OptimizingJitCompiler
         EmitStoreValToSlotAddr();
         il.Emit(OpCodes.Br, lblDone);
 
-        // AddTransition fast path
         il.MarkLabel(lblCheckAdd);
         il.Emit(OpCodes.Ldloc, locIc);
         il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
@@ -3024,7 +4111,7 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Br, lblDone);
 
         il.MarkLabel(lblSlow);
-        materialize(valReg);
+        materializeWeb(valWeb);
         il.EmitSetPc(pc + 1);
         il.Emit(OpCodes.Ldarg_0);
         il.EmitRegAddr(locR0, objReg);
@@ -3037,23 +4124,31 @@ internal static class OptimizingJitCompiler
         il.MarkLabel(lblDone);
     }
 
-    private static void EmitGetElemTier2(ILGenerator il, int pc, int dstReg, int objReg, int keyReg, int icIdx,
+    private static void EmitGetElemTier2(
+        ILGenerator il, int pc, int dstWeb, int dstReg, int objReg, int keyWeb, int keyReg, int icIdx,
         RegKind dstKind, RegKind keyKind, LocalBuilder? dstUnboxed, LocalBuilder? keyUnboxed,
         LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems,
-        LocalBuilder locDbl, LocalBuilder locInt, LocalBuilder locJsVal, Action<int> materialize, Action<int, int, LocalBuilder> emitStoreDst)
+        LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt, LocalBuilder locJsVal,
+        Action<int> materializeWeb, Action<int, int, int, LocalBuilder> emitStoreDst)
     {
+        var lblNotObj = il.DefineLabel();
         var lblCheckTa = il.DefineLabel();
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblHaveVal = il.DefineLabel();
         var lblDone = il.DefineLabel();
 
-        // Check ov.IsObject
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblNotObj);
 
-        // Extract integer index into locInt (zero XOR if keyKind is Int32!)
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
+        il.Emit(OpCodes.Stloc, locJsObj);
+
+        // Extract non-negative integer index into locInt; on non-integer/non-number key jump to KeyedOwnData IC!
         if (keyKind == RegKind.Int32)
         {
             il.Emit(OpCodes.Ldloc, keyUnboxed!);
@@ -3080,7 +4175,7 @@ internal static class OptimizingJitCompiler
             il.EmitRegAddr(locR0, keyReg);
             il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
             il.Emit(OpCodes.Ldc_I8, 15L);
-            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
             il.EmitRegAddr(locR0, keyReg);
             il.EmitLoadNumberFromAddr();
             il.Emit(OpCodes.Dup);
@@ -3096,12 +4191,7 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Bne_Un, lblSlow);
         }
 
-        il.EmitRegAddr(locR0, objReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
-        il.Emit(OpCodes.Stloc, locJsObj);
-
-        // Dense JsArray fast path (ZERO Castclass!)
+        // Dense JsArray fast path
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindArray);
@@ -3149,12 +4239,12 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Br, lblHaveVal);
         }
 
-        // TypedArray ZERO-XOR unboxed fast path (ZERO Castclass!)
+        // TypedArray ZERO-XOR unboxed fast path
         il.MarkLabel(lblCheckTa);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         if (dstKind == RegKind.Double)
         {
             il.Emit(OpCodes.Ldloc, locJsObj);
@@ -3163,6 +4253,7 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Ldloca, dstUnboxed!);
             il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedGetDouble);
             il.Emit(OpCodes.Brtrue, lblDone);
+            il.Emit(OpCodes.Br, lblSlow);
         }
         else
         {
@@ -3173,11 +4264,148 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Ldloca, locJsVal);
             il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedGetFast);
             il.Emit(OpCodes.Brtrue, lblHaveVal);
+            il.Emit(OpCodes.Br, lblSlow);
         }
+
+        // KeyedOwnData IC fast path (computed string/number key on shaped object: bin[e.o], env.vars[n], obj[idx])
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        if (keyKind != RegKind.Boxed) il.Emit(OpCodes.Br, lblSlow);
+        else
+        {
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+            il.Emit(OpCodes.Br, lblKeyedHit);
+        }
+
+        il.MarkLabel(lblKeyedNum);
+        if (keyKind == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else if (keyKind == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.EmitRegAddr(locR0, keyReg);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelem, typeof(JsValue));
+        il.Emit(OpCodes.Stloc, locJsVal);
+        if (dstKind == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Stloc, dstUnboxed!);
+            il.Emit(OpCodes.Br, lblDone);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Beq, lblSlow);
+            il.Emit(OpCodes.Br, lblHaveVal);
+        }
+
+        // String character index fast path (str[idx])
+        il.MarkLabel(lblNotObj);
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        if (keyKind == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Stloc, locInt);
+        }
+        else if (keyKind == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.EmitRegAddr(locR0, keyReg);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locDbl);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Ldloc, locDbl);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        il.Emit(OpCodes.Ldarg_0);
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryStringGetElem);
+        il.Emit(OpCodes.Stloc, locJsVal);
+        il.Emit(OpCodes.Ldloca, locJsVal);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+        il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+        il.Emit(OpCodes.Beq, lblSlow);
+        il.Emit(OpCodes.Br, lblHaveVal);
 
         // Slow path
         il.MarkLabel(lblSlow);
-        materialize(keyReg);
+        materializeWeb(keyWeb);
         il.EmitSetPc(pc + 1);
         il.Emit(OpCodes.Ldarg_0);
         il.EmitRegAddr(locR0, objReg);
@@ -3187,26 +4415,40 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Stloc, locJsVal);
 
         il.MarkLabel(lblHaveVal);
-        emitStoreDst(pc, dstReg, locJsVal);
+        emitStoreDst(pc, dstWeb, dstReg, locJsVal);
 
         il.MarkLabel(lblDone);
     }
 
-    private static void EmitSetElemTier2(ILGenerator il, int pc, int objReg, int keyReg, int valReg, int icIdx, bool strict,
+    private static void EmitSetElemTier2(
+        ILGenerator il, int pc, int objReg, int keyWeb, int keyReg, int valWeb, int valReg, int icIdx, bool strict,
         RegKind keyKind, RegKind valKind, LocalBuilder? keyUnboxed, LocalBuilder? valUnboxed,
         LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems,
-        LocalBuilder locDbl, LocalBuilder locInt, Action<int> materialize)
+        LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt, Action<int> materializeWeb)
     {
         var lblCheckTa = il.DefineLabel();
+        var lblCheckAppend = il.DefineLabel();
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblDone = il.DefineLabel();
+
+        void EmitStoreValToAddr()
+        {
+            if (valKind == RegKind.Double) { il.Emit(OpCodes.Ldloc, valUnboxed!); il.EmitStoreNumberToAddr(); }
+            else if (valKind == RegKind.Int32) { il.Emit(OpCodes.Ldloc, valUnboxed!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
+            else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+        }
 
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
         il.Emit(OpCodes.Bne_Un, lblSlow);
 
-        // Extract integer index into locInt
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
+        il.Emit(OpCodes.Stloc, locJsObj);
+
         if (keyKind == RegKind.Int32)
         {
             il.Emit(OpCodes.Ldloc, keyUnboxed!);
@@ -3233,7 +4475,7 @@ internal static class OptimizingJitCompiler
             il.EmitRegAddr(locR0, keyReg);
             il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
             il.Emit(OpCodes.Ldc_I8, 15L);
-            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
             il.EmitRegAddr(locR0, keyReg);
             il.EmitLoadNumberFromAddr();
             il.Emit(OpCodes.Dup);
@@ -3249,12 +4491,7 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Bne_Un, lblSlow);
         }
 
-        il.EmitRegAddr(locR0, objReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
-        il.Emit(OpCodes.Stloc, locJsObj);
-
-        // Dense JsArray fast path (ZERO Castclass!)
+        // Dense JsArray fast write + exact-length append
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindArray);
@@ -3269,7 +4506,7 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldloc, locInt);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-        il.Emit(OpCodes.Bge_Un, lblSlow);
+        il.Emit(OpCodes.Bge_Un, lblCheckAppend);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
         il.Emit(OpCodes.Stloc, locArrItems);
@@ -3287,26 +4524,35 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldloc, locArrItems);
         il.Emit(OpCodes.Ldloc, locInt);
         il.Emit(OpCodes.Ldelema, typeof(JsValue));
-        if (valKind == RegKind.Double) { il.Emit(OpCodes.Ldloc, valUnboxed!); il.EmitStoreNumberToAddr(); }
-        else if (valKind == RegKind.Int32) { il.Emit(OpCodes.Ldloc, valUnboxed!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
-        else { il.EmitRegAddr(locR0, valReg); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+        EmitStoreValToAddr();
         il.Emit(OpCodes.Br, lblDone);
 
-        // TypedArray ZERO-XOR unboxed fast path!
+        il.MarkLabel(lblCheckAppend);
+        materializeWeb(valWeb);
+        il.EmitSetPc(pc + 1);
+        il.Emit(OpCodes.Ldloc, locJsArr);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.EmitRegAddr(locR0, valReg);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayAppend);
+        il.Emit(OpCodes.Brtrue, lblDone);
+        il.Emit(OpCodes.Br, lblSlow);
+
+        // TypedArray ZERO-XOR unboxed fast write
         il.MarkLabel(lblCheckTa);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         if (valKind <= RegKind.Double)
         {
             il.Emit(OpCodes.Ldloc, locJsObj);
             il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsTypedArray);
             il.Emit(OpCodes.Ldloc, locInt);
-            il.Emit(OpCodes.Ldloc, valUnboxed!);
-            if (valKind == RegKind.Int32) il.Emit(OpCodes.Conv_R8);
+            if (valKind == RegKind.Double) il.Emit(OpCodes.Ldloc, valUnboxed!);
+            else { il.Emit(OpCodes.Ldloc, valUnboxed!); il.Emit(OpCodes.Conv_R8); }
             il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedSetDouble);
             il.Emit(OpCodes.Brtrue, lblDone);
+            il.Emit(OpCodes.Br, lblSlow);
         }
         else
         {
@@ -3317,11 +4563,81 @@ internal static class OptimizingJitCompiler
             il.EmitRegAddr(locR0, valReg);
             il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedSetFast);
             il.Emit(OpCodes.Brtrue, lblDone);
+            il.Emit(OpCodes.Br, lblSlow);
         }
 
+        // KeyedOwnData IC fast write
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        if (keyKind != RegKind.Boxed) il.Emit(OpCodes.Br, lblSlow);
+        else
+        {
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+            il.Emit(OpCodes.Br, lblKeyedHit);
+        }
+
+        il.MarkLabel(lblKeyedNum);
+        if (keyKind == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else if (keyKind == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.EmitRegAddr(locR0, keyReg);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        EmitStoreValToAddr();
+        il.Emit(OpCodes.Br, lblDone);
+
         il.MarkLabel(lblSlow);
-        materialize(keyReg);
-        materialize(valReg);
+        materializeWeb(keyWeb);
+        materializeWeb(valWeb);
         il.EmitSetPc(pc + 1);
         il.Emit(OpCodes.Ldarg_0);
         il.EmitRegAddr(locR0, objReg);
@@ -3334,11 +4650,15 @@ internal static class OptimizingJitCompiler
         il.MarkLabel(lblDone);
     }
 
-    private static void EmitSetElemKTier2(ILGenerator il, int pc, int resReg, int objReg, int keyReg, int constIdx, int icIdx, bool strict,
-        RegKind keyKind, LocalBuilder? keyUnboxed, LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK,
-        LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locDbl, LocalBuilder locInt, Action<int> materialize)
+    private static void EmitSetElemKTier2(
+        ILGenerator il, int pc, int resReg, int objReg, int keyWeb, int keyReg, int constIdx, int icIdx, bool strict,
+        RegKind keyKind, LocalBuilder? keyUnboxed,
+        LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK, LocalBuilder locJsObj, LocalBuilder locJsArr, LocalBuilder locArrItems,
+        LocalBuilder locObj, LocalBuilder locDbl, LocalBuilder locInt, Action<int> materializeWeb)
     {
         var lblCheckTa = il.DefineLabel();
+        var lblCheckAppend = il.DefineLabel();
+        var lblCheckKeyedIc = il.DefineLabel();
         var lblSlow = il.DefineLabel();
         var lblDone = il.DefineLabel();
 
@@ -3347,7 +4667,11 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
         il.Emit(OpCodes.Bne_Un, lblSlow);
 
-        // Extract integer index into locInt
+        il.EmitRegAddr(locR0, objReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
+        il.Emit(OpCodes.Stloc, locJsObj);
+
         if (keyKind == RegKind.Int32)
         {
             il.Emit(OpCodes.Ldloc, keyUnboxed!);
@@ -3374,7 +4698,7 @@ internal static class OptimizingJitCompiler
             il.EmitRegAddr(locR0, keyReg);
             il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
             il.Emit(OpCodes.Ldc_I8, 15L);
-            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.Emit(OpCodes.Ble_Un, lblCheckKeyedIc);
             il.EmitRegAddr(locR0, keyReg);
             il.EmitLoadNumberFromAddr();
             il.Emit(OpCodes.Dup);
@@ -3390,12 +4714,6 @@ internal static class OptimizingJitCompiler
             il.Emit(OpCodes.Bne_Un, lblSlow);
         }
 
-        il.EmitRegAddr(locR0, objReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-        il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsObject);
-        il.Emit(OpCodes.Stloc, locJsObj);
-
-        // Dense JsArray fast path (sieve: a[j] = false!)
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindArray);
@@ -3410,7 +4728,7 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Ldloc, locInt);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-        il.Emit(OpCodes.Bge_Un, lblSlow);
+        il.Emit(OpCodes.Bge_Un, lblCheckAppend);
         il.Emit(OpCodes.Ldloc, locJsArr);
         il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
         il.Emit(OpCodes.Stloc, locArrItems);
@@ -3432,12 +4750,20 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
         il.Emit(OpCodes.Br, lblDone);
 
-        // TypedArray fast path
+        il.MarkLabel(lblCheckAppend);
+        il.EmitSetPc(pc + 1);
+        il.Emit(OpCodes.Ldloc, locJsArr);
+        il.Emit(OpCodes.Ldloc, locInt);
+        il.EmitConstAddr(locK, constIdx);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayAppend);
+        il.Emit(OpCodes.Brtrue, lblDone);
+        il.Emit(OpCodes.Br, lblSlow);
+
         il.MarkLabel(lblCheckTa);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Ldfld, IlMeta.JsObject_ElementKind);
         il.EmitInt(JsObject.ElementKindTypedArray);
-        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Bne_Un, lblCheckKeyedIc);
         il.Emit(OpCodes.Ldloc, locJsObj);
         il.Emit(OpCodes.Call, IlMeta.Unsafe_AsJsTypedArray);
         il.Emit(OpCodes.Ldloc, locInt);
@@ -3445,9 +4771,79 @@ internal static class OptimizingJitCompiler
         il.EmitConstAddr(locK, constIdx);
         il.Emit(OpCodes.Call, IlMeta.Vm_JitTypedSetFast);
         il.Emit(OpCodes.Brtrue, lblDone);
+        il.Emit(OpCodes.Br, lblSlow);
+
+        var lblKeyedNum = il.DefineLabel();
+        var lblKeyedHit = il.DefineLabel();
+        il.MarkLabel(lblCheckKeyedIc);
+        il.EmitIcAddr(locIcs, icIdx);
+        il.Emit(OpCodes.Stloc, locIc);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Kind);
+        il.EmitInt(IcKind.KeyedOwnData);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Shape);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Shape);
+        il.Emit(OpCodes.Bne_Un, lblSlow);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Target);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locObj);
+        il.Emit(OpCodes.Brfalse, lblKeyedNum);
+        if (keyKind != RegKind.Boxed) il.Emit(OpCodes.Br, lblSlow);
+        else
+        {
+            il.Emit(OpCodes.Ldloc, locObj);
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+            il.Emit(OpCodes.Br, lblKeyedHit);
+        }
+
+        il.MarkLabel(lblKeyedNum);
+        if (keyKind == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else if (keyKind == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, keyUnboxed!);
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, keyReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblSlow);
+            il.EmitRegAddr(locR0, keyReg);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Ldloc, locIc);
+            il.Emit(OpCodes.Ldfld, IlMeta.Ic_Epoch);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Bne_Un, lblSlow);
+        }
+
+        il.MarkLabel(lblKeyedHit);
+        il.Emit(OpCodes.Ldloc, locJsObj);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Slots);
+        il.Emit(OpCodes.Ldloc, locIc);
+        il.Emit(OpCodes.Ldfld, IlMeta.Ic_Slot);
+        il.Emit(OpCodes.Ldelema, typeof(JsValue));
+        il.EmitConstAddr(locK, constIdx);
+        il.Emit(OpCodes.Call, IlMeta.JsValue_Store);
+        il.Emit(OpCodes.Br, lblDone);
 
         il.MarkLabel(lblSlow);
-        materialize(keyReg);
+        materializeWeb(keyWeb);
         il.EmitSetPc(pc + 1);
         il.Emit(OpCodes.Ldarg_0);
         il.EmitRegAddr(locR0, objReg);
@@ -3466,332 +4862,7 @@ internal static class OptimizingJitCompiler
         }
     }
 
-    private static void EmitCallTier2(ILGenerator il, int pc, int dstReg, int fnReg, int thisReg, int argStart, int argc,
-        string? knownPropName, JsJitOptions options, RegKind[] kinds, LocalBuilder?[] unboxed,
-        LocalBuilder locR0, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locJsArr, LocalBuilder locArrItems, LocalBuilder locInt,
-        LocalBuilder locJsVal, LocalBuilder locDbl,
-        Action<int> materialize, Action<int> emitLoadAsDouble, Action<int, int, LocalBuilder> emitStoreDst)
-    {
-        var lblNormalClosure = il.DefineLabel();
-        var lblCheckClosure = il.DefineLabel();
-        var lblCheckBuiltin = il.DefineLabel();
-        var lblGeneral = il.DefineLabel();
-        var lblHaveVal = il.DefineLabel();
-        var lblDone = il.DefineLabel();
-
-        var mathIntrinsic = (options.EnableIntrinsics && knownPropName != null) ? TryResolveMathIntrinsic(knownPropName, argc) : null;
-        bool checkCharCodeAt = options.EnableIntrinsics && thisReg >= 0 && argc == 1 && knownPropName == "charCodeAt";
-        bool checkPush = options.EnableIntrinsics && thisReg >= 0 && argc == 1 && knownPropName == "push";
-
-        il.EmitSetPc(pc + 1);
-
-        // When calling a known Math.* or String.charCodeAt via GetProp + Call (e.g. levenshtein, float-loop),
-        // check JsBuiltin intrinsic FIRST!
-        if (mathIntrinsic.HasValue || checkCharCodeAt)
-            il.Emit(OpCodes.Br, lblCheckBuiltin);
-
-        il.MarkLabel(lblCheckClosure);
-        il.EmitRegAddr(locR0, fnReg);
-        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-        il.Emit(OpCodes.Isinst, typeof(JsClosure));
-        il.Emit(OpCodes.Dup);
-        il.Emit(OpCodes.Stloc, locClosure);
-        il.Emit(OpCodes.Brfalse, checkPush ? lblCheckBuiltin : lblGeneral);
-
-        // Fast-call dispatch when calling a pure-numeric JsClosure with 0..3 unboxed args!
-        bool allArgsUnboxed = options.EnableFastCalls && thisReg < 0 && argc <= 3;
-        if (allArgsUnboxed)
-        {
-            for (int i = 0; i < argc; i++)
-                if (kinds[argStart + i] == RegKind.Boxed) { allArgsUnboxed = false; break; }
-        }
-        if (allArgsUnboxed && kinds[dstReg] == RegKind.Double)
-        {
-            var fastType = argc switch
-            {
-                0 => typeof(JsJitFastD0),
-                1 => typeof(JsJitFastD1),
-                2 => typeof(JsJitFastD2),
-                _ => typeof(JsJitFastD3),
-            };
-            var invokeMethod = argc switch
-            {
-                0 => IlMeta.FastD0_Invoke,
-                1 => IlMeta.FastD1_Invoke,
-                2 => IlMeta.FastD2_Invoke,
-                _ => IlMeta.FastD3_Invoke,
-            };
-            il.Emit(OpCodes.Ldloc, locClosure);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
-            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_JitFastEntry);
-            il.Emit(OpCodes.Isinst, fastType);
-            il.Emit(OpCodes.Dup);
-            var locFast = il.DeclareLocal(fastType);
-            il.Emit(OpCodes.Stloc, locFast);
-            il.Emit(OpCodes.Brfalse, lblNormalClosure);
-            // Call fast(vm, callee, a0..a{argc-1}, vm.JitFastCallBudget()) directly!
-            il.Emit(OpCodes.Ldloc, locFast);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Ldloc, locClosure);
-            for (int i = 0; i < argc; i++) emitLoadAsDouble(argStart + i);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Call, IlMeta.Vm_JitFastCallBudget);
-            il.Emit(OpCodes.Callvirt, invokeMethod);
-            il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-            il.Emit(OpCodes.Br, lblDone);
-        }
-
-        il.MarkLabel(lblNormalClosure);
-        for (int i = 0; i < argc; i++) materialize(argStart + i);
-        if (thisReg >= 0) materialize(thisReg);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Ldloc, locClosure);
-        il.EmitInt(thisReg);
-        il.EmitInt(argStart);
-        il.EmitInt(argc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallClosure);
-        il.Emit(OpCodes.Stloc, locJsVal);
-        il.Emit(OpCodes.Br, lblHaveVal);
-
-        if (mathIntrinsic.HasValue || checkCharCodeAt || checkPush)
-        {
-            var builtinFailTarget = (mathIntrinsic.HasValue || checkCharCodeAt) ? lblCheckClosure : lblGeneral;
-            il.MarkLabel(lblCheckBuiltin);
-            il.EmitRegAddr(locR0, fnReg);
-            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-            il.Emit(OpCodes.Isinst, typeof(JsBuiltin));
-            il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Stloc, locBuiltin);
-            il.Emit(OpCodes.Brfalse, builtinFailTarget);
-
-            if (mathIntrinsic.HasValue)
-            {
-                var (id, method) = mathIntrinsic.Value;
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)id);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                for (int i = 0; i < argc; i++)
-                {
-                    if (kinds[argStart + i] == RegKind.Boxed)
-                    {
-                        il.EmitRegAddr(locR0, argStart + i);
-                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                        il.Emit(OpCodes.Ldc_I8, 15L);
-                        il.Emit(OpCodes.Ble_Un, lblGeneral);
-                    }
-                }
-                for (int i = 0; i < argc; i++) emitLoadAsDouble(argStart + i);
-                il.Emit(OpCodes.Call, method);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else
-                {
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.EmitStoreNumberToAddr();
-                    if (kinds[dstReg] == RegKind.Int32)
-                    {
-                        il.EmitRegAddr(locR0, dstReg);
-                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                        il.Emit(OpCodes.Stloc, locJsVal);
-                        il.Emit(OpCodes.Br, lblHaveVal);
-                    }
-                    else il.Emit(OpCodes.Br, lblDone);
-                }
-            }
-            else if (checkCharCodeAt)
-            {
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)BuiltinIntrinsic.StringCharCodeAt);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, thisReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-
-                if (kinds[argStart] == RegKind.Int32)
-                {
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Stloc, locInt);
-                }
-                else if (kinds[argStart] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Conv_I4);
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locInt);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Bne_Un, lblGeneral);
-                }
-                else
-                {
-                    il.EmitRegAddr(locR0, argStart);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                    il.Emit(OpCodes.Ldc_I8, 15L);
-                    il.Emit(OpCodes.Ble_Un, lblGeneral);
-                    il.EmitRegAddr(locR0, argStart);
-                    il.EmitLoadNumberFromAddr();
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.Emit(OpCodes.Conv_I4);
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locInt);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.Emit(OpCodes.Bne_Un, lblGeneral);
-                }
-
-                il.EmitRegAddr(locR0, thisReg);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCharCodeAt);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else
-                {
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.EmitStoreNumberToAddr();
-                    if (kinds[dstReg] == RegKind.Int32)
-                    {
-                        il.EmitRegAddr(locR0, dstReg);
-                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                        il.Emit(OpCodes.Stloc, locJsVal);
-                        il.Emit(OpCodes.Br, lblHaveVal);
-                    }
-                    else il.Emit(OpCodes.Br, lblDone);
-                }
-            }
-            else if (checkPush)
-            {
-                var lblSlowPush = il.DefineLabel();
-                var lblPushDone = il.DefineLabel();
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)BuiltinIntrinsic.ArrayPush);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, thisReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, thisReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-                il.Emit(OpCodes.Isinst, typeof(JsArray));
-                il.Emit(OpCodes.Dup);
-                il.Emit(OpCodes.Stloc, locJsArr);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Dense);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_LengthWritable);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                il.Emit(OpCodes.Dup);
-                il.Emit(OpCodes.Stloc, locInt);
-                il.Emit(OpCodes.Ldc_I4, unchecked((int)(uint.MaxValue - 1)));
-                il.Emit(OpCodes.Bge_Un, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Call, IlMeta.JsObject_GetProto);
-                il.Emit(OpCodes.Call, IlMeta.JsArray_ProtoChainMayHaveIndices);
-                il.Emit(OpCodes.Brtrue, lblGeneral);
-
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
-                il.Emit(OpCodes.Stloc, locArrItems);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldloc, locArrItems);
-                il.Emit(OpCodes.Ldlen);
-                il.Emit(OpCodes.Conv_I4);
-                il.Emit(OpCodes.Bge_Un, lblSlowPush);
-
-                il.Emit(OpCodes.Ldloc, locArrItems);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                if (kinds[argStart] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[argStart]!); il.EmitStoreNumberToAddr(); }
-                else if (kinds[argStart] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[argStart]!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
-                else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldc_I4_1);
-                il.Emit(OpCodes.Add);
-                il.Emit(OpCodes.Stfld, IlMeta.JsArray_Length);
-                il.Emit(OpCodes.Br, lblPushDone);
-
-                il.MarkLabel(lblSlowPush);
-                materialize(argStart);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.EmitRegAddr(locR0, argStart);
-                il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
-
-                il.MarkLabel(lblPushDone);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else if (kinds[dstReg] == RegKind.Int32)
-                {
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Newobj, IlMeta.JsValue_CtorDouble);
-                    il.Emit(OpCodes.Stloc, locJsVal);
-                    il.Emit(OpCodes.Br, lblHaveVal);
-                }
-                else
-                {
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.EmitStoreNumberToAddr();
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-            }
-        }
-
-        il.MarkLabel(lblGeneral);
-        for (int i = 0; i < argc; i++) materialize(argStart + i);
-        if (thisReg >= 0) materialize(thisReg);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.EmitRegAddr(locR0, fnReg);
-        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-        il.EmitInt(thisReg);
-        il.EmitInt(argStart);
-        il.EmitInt(argc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallGeneral);
-        il.Emit(OpCodes.Stloc, locJsVal);
-
-        il.MarkLabel(lblHaveVal);
-        emitStoreDst(pc, dstReg, locJsVal);
-        il.MarkLabel(lblDone);
-    }
-
-    private static (BuiltinIntrinsic Id, MethodInfo Method)? TryResolveMathIntrinsic(string propName, int argc)
+    internal static (BuiltinIntrinsic Id, MethodInfo? Method)? TryResolveMathIntrinsic(string propName, int argc)
     {
         if (argc == 1)
         {
@@ -3805,10 +4876,17 @@ internal static class OptimizingJitCompiler
                 "round" => (BuiltinIntrinsic.MathRound, IlMeta.Vm_JitMathRound),
                 "sin" => (BuiltinIntrinsic.MathSin, IlMeta.Math_Sin),
                 "cos" => (BuiltinIntrinsic.MathCos, IlMeta.Math_Cos),
+                "tan" => (BuiltinIntrinsic.MathTan, IlMeta.Math_Tan),
+                "cbrt" => (BuiltinIntrinsic.MathCbrt, IlMeta.Math_Cbrt),
                 "log" => (BuiltinIntrinsic.MathLog, IlMeta.Math_Log),
+                "log10" => (BuiltinIntrinsic.MathLog10, IlMeta.Math_Log10),
+                "log2" => (BuiltinIntrinsic.MathLog2, IlMeta.Math_Log2),
                 "exp" => (BuiltinIntrinsic.MathExp, IlMeta.Math_Exp),
+                "sign" => (BuiltinIntrinsic.MathSign, IlMeta.Vm_JitMathSign),
                 "fround" => (BuiltinIntrinsic.MathFround, IlMeta.Vm_JitMathFround),
                 "clz32" => (BuiltinIntrinsic.MathClz32, IlMeta.Vm_JitMathClz32),
+                "min" => (BuiltinIntrinsic.MathMin, null), // 1-arg Math.min(x) on number is identity
+                "max" => (BuiltinIntrinsic.MathMax, null), // 1-arg Math.max(x) on number is identity
                 _ => null,
             };
         }
@@ -3821,6 +4899,7 @@ internal static class OptimizingJitCompiler
                 "min" => (BuiltinIntrinsic.MathMin, IlMeta.Vm_JitMathMin2),
                 "max" => (BuiltinIntrinsic.MathMax, IlMeta.Vm_JitMathMax2),
                 "atan2" => (BuiltinIntrinsic.MathAtan2, IlMeta.Math_Atan2),
+                "hypot" => (BuiltinIntrinsic.MathHypot, IlMeta.Vm_JitMathHypot2),
                 _ => null,
             };
         }
@@ -3833,15 +4912,793 @@ internal static class OptimizingJitCompiler
                 _ => null,
             };
         }
+        if (argc == 4)
+        {
+            return propName switch
+            {
+                "min" => (BuiltinIntrinsic.MathMin, IlMeta.Vm_JitMathMin4),
+                "max" => (BuiltinIntrinsic.MathMax, IlMeta.Vm_JitMathMax4),
+                _ => null,
+            };
+        }
         return null;
     }
 
-    private static void EmitCallMethodTier2(ILGenerator il, int pc, int dstReg, int objReg, int propConst, int icIdx, int argStart, int argc,
-        string propName, JsJitOptions options, RegKind[] kinds, LocalBuilder?[] unboxed,
+    private static (BuiltinIntrinsic Id, MethodInfo Method)? TryResolveNumberIsIntrinsic(string propName, int argc)
+    {
+        if (argc != 1) return null;
+        return propName switch
+        {
+            "isFinite" => (BuiltinIntrinsic.NumberIsFinite, IlMeta.Vm_JitNumberIsFinite),
+            "isNaN" => (BuiltinIntrinsic.NumberIsNaN, IlMeta.Vm_JitNumberIsNaN),
+            "isInteger" => (BuiltinIntrinsic.NumberIsInteger, IlMeta.Vm_JitNumberIsInteger),
+            "isSafeInteger" => (BuiltinIntrinsic.NumberIsSafeInteger, IlMeta.Vm_JitNumberIsSafeInteger),
+            _ => null,
+        };
+    }
+
+    private static (BuiltinIntrinsic Id, int Kind, bool IsSet)? TryResolveDataViewIntrinsic(string propName, int argc)
+    {
+        return propName switch
+        {
+            "getInt32" when argc is 1 or 2 => (BuiltinIntrinsic.DataViewGetInt32, 0, false),
+            "getUint32" when argc is 1 or 2 => (BuiltinIntrinsic.DataViewGetUint32, 1, false),
+            "getFloat64" when argc is 1 or 2 => (BuiltinIntrinsic.DataViewGetFloat64, 2, false),
+            "setInt32" when argc is 2 or 3 => (BuiltinIntrinsic.DataViewSetInt32, 0, true),
+            "setUint32" when argc is 2 or 3 => (BuiltinIntrinsic.DataViewSetUint32, 1, true),
+            "setFloat64" when argc is 2 or 3 => (BuiltinIntrinsic.DataViewSetFloat64, 2, true),
+            _ => null,
+        };
+    }
+
+    /// <summary>Emits inline <c>depthRemaining = vm._spLimit - vm.Sp; if (depthRemaining &lt;= 0) vm.JitThrowStackOverflow();</c> onto the IL stack.</summary>
+    private static void EmitInlineFastCallBudget(ILGenerator il)
+    {
+        var lblOk = il.DefineLabel();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, IlMeta.Vm_SpLimit);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, IlMeta.Vm_Sp);
+        il.Emit(OpCodes.Sub);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Bgt_S, lblOk);
+        il.Emit(OpCodes.Pop);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Call, IlMeta.Vm_JitThrowStackOverflow);
+        il.EmitInt(1);
+        il.MarkLabel(lblOk);
+    }
+
+    /// <summary>Extracts an exact integer index from <paramref name="argReg"/> (<paramref name="argWeb"/>) into <paramref name="locInt"/>, branching to <paramref name="lblFail"/> otherwise.</summary>
+    private static void EmitExtractIntArgOrBranch(
+        ILGenerator il, BytecodeAnalysis a, int argWeb, int argReg, RegKind[] kinds, LocalBuilder?[] unboxed,
+        LocalBuilder locR0, LocalBuilder locDbl, LocalBuilder locInt, Label lblFail)
+    {
+        if (a.TryGetConstInt32Web(argWeb, out int cv))
+        {
+            il.EmitInt(cv);
+            il.Emit(OpCodes.Stloc, locInt);
+        }
+        else if (kinds[argWeb] == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, unboxed[argWeb]!);
+            il.Emit(OpCodes.Stloc, locInt);
+        }
+        else if (kinds[argWeb] == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, unboxed[argWeb]!);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Ldloc, unboxed[argWeb]!);
+            il.Emit(OpCodes.Bne_Un, lblFail);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, argReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, 15L);
+            il.Emit(OpCodes.Ble_Un, lblFail);
+            il.EmitRegAddr(locR0, argReg);
+            il.EmitLoadNumberFromAddr();
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locDbl);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.Emit(OpCodes.Conv_R8);
+            il.Emit(OpCodes.Ldloc, locDbl);
+            il.Emit(OpCodes.Bne_Un, lblFail);
+        }
+    }
+
+    private static void EmitGuardedBuiltinDispatch(
+        ILGenerator il, int pc, BytecodeAnalysis a, int dstWeb, int dstReg, int receiverReg, int argStart, int argc,
+        string propName, RegKind[] kinds, LocalBuilder?[] unboxed,
+        LocalBuilder locR0, LocalBuilder locBuiltin, LocalBuilder locJsArr, LocalBuilder locArrItems,
+        LocalBuilder locInt, LocalBuilder locInt2, LocalBuilder locBool, LocalBuilder locJsVal, LocalBuilder locJsVal2, LocalBuilder locDbl,
+        Label lblGeneral, Label lblHaveVal, Label lblDone,
+        Action<int> materializeWeb, Action<int> emitLoadWebAsDouble, Action<int, int, int> emitStoreDoubleDst)
+    {
+        var mathIntrinsic = TryResolveMathIntrinsic(propName, argc);
+        if (mathIntrinsic.HasValue)
+        {
+            var (id, method) = mathIntrinsic.Value;
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)id);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+
+            for (int i = 0; i < argc; i++)
+            {
+                int aw = a.UseWeb(pc, argStart + i);
+                if (kinds[aw] == RegKind.Boxed && !a.TryGetConstDoubleWeb(aw, out _))
+                {
+                    il.EmitRegAddr(locR0, argStart + i);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, 15L);
+                    il.Emit(OpCodes.Ble_Un, lblGeneral);
+                }
+            }
+            for (int i = 0; i < argc; i++) emitLoadWebAsDouble(a.UseWeb(pc, argStart + i));
+            if (method != null) il.Emit(OpCodes.Call, method);
+            emitStoreDoubleDst(pc, dstWeb, dstReg);
+            il.Emit(OpCodes.Br, lblDone);
+            return;
+        }
+
+        var numIsIntrinsic = TryResolveNumberIsIntrinsic(propName, argc);
+        if (numIsIntrinsic.HasValue)
+        {
+            var (id, method) = numIsIntrinsic.Value;
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)id);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+
+            int aw = a.UseWeb(pc, argStart);
+            if (kinds[aw] == RegKind.Boxed && !a.TryGetConstDoubleWeb(aw, out _))
+            {
+                var lblIsNum = il.DefineLabel();
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, 15L);
+                il.Emit(OpCodes.Bgt_Un_S, lblIsNum);
+                // Number.is*(nonNumber) is always false without coercion!
+                il.Emit(OpCodes.Call, IlMeta.JsValue_GetFalse);
+                il.Emit(OpCodes.Stloc, locJsVal);
+                il.Emit(OpCodes.Br, lblHaveVal);
+                il.MarkLabel(lblIsNum);
+            }
+            emitLoadWebAsDouble(aw);
+            il.Emit(OpCodes.Call, method);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 1 && propName == "fromCharCode")
+        {
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.StringFromCharCode);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            int aw = a.UseWeb(pc, argStart);
+            if (kinds[aw] == RegKind.Boxed && !a.TryGetConstDoubleWeb(aw, out _))
+            {
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                il.Emit(OpCodes.Ldc_I8, 15L);
+                il.Emit(OpCodes.Ble_Un, lblGeneral);
+            }
+            il.Emit(OpCodes.Ldarg_0);
+            emitLoadWebAsDouble(aw);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitStringFromCharCode);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (receiverReg < 0) return;
+
+        if (argc == 1 && propName is "charCodeAt" or "charAt" or "codePointAt")
+        {
+            var id = propName == "charCodeAt"
+                ? BuiltinIntrinsic.StringCharCodeAt
+                : propName == "charAt"
+                    ? BuiltinIntrinsic.StringCharAt
+                    : BuiltinIntrinsic.StringCodePointAt;
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)id);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+
+            EmitExtractIntArgOrBranch(il, a, a.UseWeb(pc, argStart), argStart, kinds, unboxed, locR0, locDbl, locInt, lblGeneral);
+
+            if (id == BuiltinIntrinsic.StringCharCodeAt)
+            {
+                il.EmitRegAddr(locR0, receiverReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCharCodeAt);
+                emitStoreDoubleDst(pc, dstWeb, dstReg);
+                il.Emit(OpCodes.Br, lblDone);
+            }
+            else if (id == BuiltinIntrinsic.StringCharAt)
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.EmitRegAddr(locR0, receiverReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCharAt);
+                il.Emit(OpCodes.Stloc, locJsVal);
+                il.Emit(OpCodes.Br, lblHaveVal);
+            }
+            else
+            {
+                il.EmitRegAddr(locR0, receiverReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCodePointAt);
+                il.Emit(OpCodes.Stloc, locJsVal);
+                il.Emit(OpCodes.Br, lblHaveVal);
+            }
+            return;
+        }
+
+        if (argc == 1 && propName == "push")
+        {
+            var lblSlowPush = il.DefineLabel();
+            var lblPushDone = il.DefineLabel();
+            int aw = a.UseWeb(pc, argStart);
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.ArrayPush);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Isinst, typeof(JsArray));
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locJsArr);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Dense);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_LengthWritable);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.Emit(OpCodes.Ldc_I4, unchecked((int)(uint.MaxValue - 1)));
+            il.Emit(OpCodes.Bge_Un, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Call, IlMeta.JsObject_GetProto);
+            il.Emit(OpCodes.Call, IlMeta.JsArray_ProtoChainMayHaveIndices);
+            il.Emit(OpCodes.Brtrue, lblGeneral);
+
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
+            il.Emit(OpCodes.Stloc, locArrItems);
+            il.Emit(OpCodes.Ldloc, locInt);
+            il.Emit(OpCodes.Ldloc, locArrItems);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Bge_Un, lblSlowPush);
+
+            il.Emit(OpCodes.Ldloc, locArrItems);
+            il.Emit(OpCodes.Ldloc, locInt);
+            il.Emit(OpCodes.Ldelema, typeof(JsValue));
+            if (kinds[aw] <= RegKind.Double || a.TryGetConstDoubleWeb(aw, out _)) { emitLoadWebAsDouble(aw); il.EmitStoreNumberToAddr(); }
+            else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldloc, locInt);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stfld, IlMeta.JsArray_Length);
+            il.Emit(OpCodes.Br, lblPushDone);
+
+            il.MarkLabel(lblSlowPush);
+            materializeWeb(aw);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.EmitRegAddr(locR0, argStart);
+            il.Emit(OpCodes.Ldobj, typeof(JsValue));
+            il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
+
+            il.MarkLabel(lblPushDone);
+            il.Emit(OpCodes.Ldloc, locJsArr);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
+            il.Emit(OpCodes.Conv_R_Un);
+            il.Emit(OpCodes.Conv_R8);
+            emitStoreDoubleDst(pc, dstWeb, dstReg);
+            il.Emit(OpCodes.Br, lblDone);
+            return;
+        }
+
+        if (argc == 0 && propName == "pop")
+        {
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.ArrayPop);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldloca, locJsVal2);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitTryArrayPop);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsVal2);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 1 && propName == "get")
+        {
+            int kw = a.UseWeb(pc, argStart);
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.MapGet);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            if (kinds[kw] <= RegKind.Double || a.TryGetConstDoubleWeb(kw, out _))
+            {
+                emitLoadWebAsDouble(kw);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapGetDouble);
+            }
+            else
+            {
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Ldloca, locJsVal2);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapGet);
+            }
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locJsVal2);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 1 && propName == "has")
+        {
+            int kw = a.UseWeb(pc, argStart);
+            bool unboxedKey = kinds[kw] <= RegKind.Double || a.TryGetConstDoubleWeb(kw, out _);
+            var lblCheckMapHas = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.EmitInt((int)BuiltinIntrinsic.SetHas);
+            il.Emit(OpCodes.Bne_Un, lblCheckMapHas);
+            il.EmitRegAddr(locR0, receiverReg);
+            if (unboxedKey) { emitLoadWebAsDouble(kw); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetHasDouble); }
+            else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetHas); }
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locBool);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+
+            il.MarkLabel(lblCheckMapHas);
+            il.Emit(OpCodes.Ldloc, locInt);
+            il.EmitInt((int)BuiltinIntrinsic.MapHas);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            if (unboxedKey) { emitLoadWebAsDouble(kw); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapHasDouble); }
+            else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapHas); }
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locBool);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 2 && propName == "set")
+        {
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.MapSet);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            materializeWeb(a.UseWeb(pc, argStart));
+            materializeWeb(a.UseWeb(pc, argStart + 1));
+            il.Emit(OpCodes.Ldarg_0);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.EmitRegAddr(locR0, argStart);
+            il.EmitRegAddr(locR0, argStart + 1);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapSet);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldobj, typeof(JsValue));
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 1 && propName == "add")
+        {
+            int kw = a.UseWeb(pc, argStart);
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)BuiltinIntrinsic.SetAdd);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            il.Emit(OpCodes.Ldarg_0);
+            il.EmitRegAddr(locR0, receiverReg);
+            if (kinds[kw] <= RegKind.Double || a.TryGetConstDoubleWeb(kw, out _))
+            {
+                emitLoadWebAsDouble(kw);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetAddDouble);
+            }
+            else
+            {
+                il.EmitRegAddr(locR0, argStart);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetAdd);
+            }
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.Emit(OpCodes.Ldobj, typeof(JsValue));
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        if (argc == 1 && propName == "delete")
+        {
+            int kw = a.UseWeb(pc, argStart);
+            bool unboxedKey = kinds[kw] <= RegKind.Double || a.TryGetConstDoubleWeb(kw, out _);
+            var lblCheckMapDel = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locInt);
+            il.EmitInt((int)BuiltinIntrinsic.SetDelete);
+            il.Emit(OpCodes.Bne_Un, lblCheckMapDel);
+            il.EmitRegAddr(locR0, receiverReg);
+            if (unboxedKey) { emitLoadWebAsDouble(kw); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetDeleteDouble); }
+            else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Ldloca, locBool); il.Emit(OpCodes.Call, IlMeta.Vm_JitTrySetDelete); }
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locBool);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+
+            il.MarkLabel(lblCheckMapDel);
+            il.Emit(OpCodes.Ldloc, locInt);
+            il.EmitInt((int)BuiltinIntrinsic.MapDelete);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+            materializeWeb(kw);
+            il.EmitRegAddr(locR0, receiverReg);
+            il.EmitRegAddr(locR0, argStart);
+            il.Emit(OpCodes.Ldloca, locBool);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitTryMapDelete);
+            il.Emit(OpCodes.Brfalse, lblGeneral);
+            il.Emit(OpCodes.Ldloc, locBool);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+            return;
+        }
+
+        var dvIntrinsic = TryResolveDataViewIntrinsic(propName, argc);
+        if (dvIntrinsic.HasValue)
+        {
+            var (id, dvKind, isSet) = dvIntrinsic.Value;
+            il.Emit(OpCodes.Ldloc, locBuiltin);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
+            il.EmitInt((int)id);
+            il.Emit(OpCodes.Bne_Un, lblGeneral);
+
+            EmitExtractIntArgOrBranch(il, a, a.UseWeb(pc, argStart), argStart, kinds, unboxed, locR0, locDbl, locInt, lblGeneral);
+
+            if (!isSet)
+            {
+                // getInt32 / getUint32 / getFloat64(offset [, littleEndian])
+                if (argc == 2)
+                    EmitLoadTruthyAsBool(il, a, a.UseWeb(pc, argStart + 1), argStart + 1, kinds, unboxed, locR0, locInt2);
+                else
+                {
+                    il.EmitInt(0);
+                    il.Emit(OpCodes.Stloc, locInt2);
+                }
+                il.EmitRegAddr(locR0, receiverReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                il.Emit(OpCodes.Ldloc, locInt2);
+                il.EmitInt(dvKind);
+                if (kinds[dstWeb] == RegKind.Double)
+                {
+                    il.Emit(OpCodes.Ldloca, unboxed[dstWeb]!);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitTryDataViewGet);
+                    il.Emit(OpCodes.Brfalse, lblGeneral);
+                    il.Emit(OpCodes.Br, lblDone);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldloca, locDbl);
+                    il.Emit(OpCodes.Call, IlMeta.Vm_JitTryDataViewGet);
+                    il.Emit(OpCodes.Brfalse, lblGeneral);
+                    il.Emit(OpCodes.Ldloc, locDbl);
+                    emitStoreDoubleDst(pc, dstWeb, dstReg);
+                    il.Emit(OpCodes.Br, lblDone);
+                }
+            }
+            else
+            {
+                // setInt32 / setUint32 / setFloat64(offset, val [, littleEndian])
+                int valW = a.UseWeb(pc, argStart + 1);
+                if (kinds[valW] == RegKind.Boxed && !a.TryGetConstDoubleWeb(valW, out _))
+                {
+                    il.EmitRegAddr(locR0, argStart + 1);
+                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+                    il.Emit(OpCodes.Ldc_I8, 15L);
+                    il.Emit(OpCodes.Ble_Un, lblGeneral);
+                }
+                if (argc == 3)
+                    EmitLoadTruthyAsBool(il, a, a.UseWeb(pc, argStart + 2), argStart + 2, kinds, unboxed, locR0, locInt2);
+                else
+                {
+                    il.EmitInt(0);
+                    il.Emit(OpCodes.Stloc, locInt2);
+                }
+                il.EmitRegAddr(locR0, receiverReg);
+                il.Emit(OpCodes.Ldloc, locInt);
+                emitLoadWebAsDouble(valW);
+                il.Emit(OpCodes.Ldloc, locInt2);
+                il.EmitInt(dvKind);
+                il.Emit(OpCodes.Call, IlMeta.Vm_JitTryDataViewSet);
+                il.Emit(OpCodes.Brfalse, lblGeneral);
+                il.Emit(OpCodes.Ldloca, locJsVal);
+                il.Emit(OpCodes.Initobj, typeof(JsValue));
+                il.Emit(OpCodes.Br, lblHaveVal);
+            }
+        }
+    }
+
+    private static void EmitLoadTruthyAsBool(
+        ILGenerator il, BytecodeAnalysis a, int web, int reg, RegKind[] kinds, LocalBuilder?[] unboxed,
+        LocalBuilder locR0, LocalBuilder dstIntBool)
+    {
+        if (a.TryGetConstInt32Web(web, out int cv))
+        {
+            il.EmitInt(cv != 0 ? 1 : 0);
+        }
+        else if (kinds[web] == RegKind.Int32)
+        {
+            il.Emit(OpCodes.Ldloc, unboxed[web]!);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Cgt_Un);
+        }
+        else if (kinds[web] == RegKind.Double)
+        {
+            il.Emit(OpCodes.Ldloc, unboxed[web]!);
+            il.Emit(OpCodes.Call, IlMeta.Math_Abs);
+            il.Emit(OpCodes.Ldc_R8, 0.0);
+            il.Emit(OpCodes.Cgt);
+        }
+        else
+        {
+            il.EmitRegAddr(locR0, reg);
+            il.Emit(OpCodes.Call, IlMeta.Vm_JitTruthy);
+        }
+        il.Emit(OpCodes.Stloc, dstIntBool);
+    }
+
+    private static bool CheckBuiltinPriority(string? propName, int argc, bool hasReceiver)
+    {
+        if (propName == null) return false;
+        if (TryResolveMathIntrinsic(propName, argc).HasValue) return true;
+        if (TryResolveNumberIsIntrinsic(propName, argc).HasValue) return true;
+        if (argc == 1 && propName == "fromCharCode") return true;
+        if (!hasReceiver) return false;
+        if (argc == 1 && propName is "charCodeAt" or "charAt" or "codePointAt" or "has" or "add" or "delete") return true;
+        if (TryResolveDataViewIntrinsic(propName, argc).HasValue) return true;
+        return false;
+    }
+
+    private static bool CheckHasAnyIntrinsic(string? propName, int argc, bool hasReceiver)
+    {
+        if (propName == null) return false;
+        if (CheckBuiltinPriority(propName, argc, hasReceiver)) return true;
+        if (!hasReceiver) return false;
+        return (argc == 1 && propName is "push" or "get")
+            || (argc == 0 && propName == "pop")
+            || (argc == 2 && propName == "set");
+    }
+
+    private static void EmitCallTier2(
+        ILGenerator il, int pc, BytecodeAnalysis a, int dstWeb, int dstReg, int fnReg, int thisReg, int argStart, int argc,
+        string? knownPropName, JsJitOptions options, bool hasHandlers, Label lblLocalUnwind,
+        RegKind[] kinds, LocalBuilder?[] unboxed, Dictionary<Type, LocalBuilder> fastCallLocals,
+        LocalBuilder locR0, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locJsArr, LocalBuilder locArrItems,
+        LocalBuilder locInt, LocalBuilder locInt2, LocalBuilder locBool, LocalBuilder locJsVal, LocalBuilder locJsVal2, LocalBuilder locDbl,
+        Action<int> materializeWeb, Action<int> emitLoadWebAsDouble,
+        Action<int, int, int, LocalBuilder> emitStoreDst, Action<int, int, int> emitStoreDoubleDst)
+    {
+        LocalBuilder GetFastLocal(Type t) =>
+            fastCallLocals.TryGetValue(t, out var lb) ? lb : (fastCallLocals[t] = il.DeclareLocal(t));
+        var lblNormalClosure = il.DefineLabel();
+        var lblCheckClosure = il.DefineLabel();
+        var lblCheckBuiltin = il.DefineLabel();
+        var lblGeneral = il.DefineLabel();
+        var lblHaveVal = il.DefineLabel();
+        var lblDone = il.DefineLabel();
+
+        bool hasIntrinsic = options.EnableIntrinsics && CheckHasAnyIntrinsic(knownPropName, argc, thisReg >= 0);
+        bool builtinFirst = options.EnableIntrinsics && CheckBuiltinPriority(knownPropName, argc, thisReg >= 0);
+
+        il.EmitSetPc(pc + 1);
+        if (builtinFirst)
+            il.Emit(OpCodes.Br, lblCheckBuiltin);
+
+        il.MarkLabel(lblCheckClosure);
+        il.EmitRegAddr(locR0, fnReg);
+        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+        il.Emit(OpCodes.Isinst, typeof(JsClosure));
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stloc, locClosure);
+        il.Emit(OpCodes.Brfalse, (hasIntrinsic && !builtinFirst) ? lblCheckBuiltin : lblGeneral);
+
+        // Fast-call dispatch when calling a pure-numeric JsClosure with 0..4 unboxed args!
+        bool allArgsUnboxed = options.EnableFastCalls && thisReg < 0 && argc <= 4;
+        if (allArgsUnboxed)
+        {
+            for (int i = 0; i < argc; i++)
+            {
+                int aw = a.UseWeb(pc, argStart + i);
+                if (kinds[aw] == RegKind.Boxed && !a.TryGetConstDoubleWeb(aw, out _)) { allArgsUnboxed = false; break; }
+            }
+        }
+        if (allArgsUnboxed && !hasHandlers && kinds[dstWeb] == RegKind.Double)
+        {
+            var fastType = argc switch
+            {
+                0 => typeof(JsJitFastD0),
+                1 => typeof(JsJitFastD1),
+                2 => typeof(JsJitFastD2),
+                3 => typeof(JsJitFastD3),
+                _ => typeof(JsJitFastD4),
+            };
+            var invokeMethod = argc switch
+            {
+                0 => IlMeta.FastD0_Invoke,
+                1 => IlMeta.FastD1_Invoke,
+                2 => IlMeta.FastD2_Invoke,
+                3 => IlMeta.FastD3_Invoke,
+                _ => IlMeta.FastD4_Invoke,
+            };
+            var locFast = GetFastLocal(fastType);
+            il.Emit(OpCodes.Ldloc, locClosure);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
+            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_JitFastEntry);
+            il.Emit(OpCodes.Isinst, fastType);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locFast);
+            il.Emit(OpCodes.Brfalse, lblNormalClosure);
+
+            il.Emit(OpCodes.Ldloc, locFast);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locClosure);
+            for (int i = 0; i < argc; i++) emitLoadWebAsDouble(a.UseWeb(pc, argStart + i));
+            EmitInlineFastCallBudget(il);
+            il.Emit(OpCodes.Callvirt, invokeMethod);
+            il.Emit(OpCodes.Stloc, unboxed[dstWeb]!);
+            il.Emit(OpCodes.Br, lblDone);
+        }
+        else if (allArgsUnboxed && (argc is 1 or 2) && kinds[dstWeb] == RegKind.Boxed)
+        {
+            // Fast boolean predicate call (JsJitFastB1 / JsJitFastB2) -> zero frame push!
+            var fastBoolType = argc == 1 ? typeof(JsJitFastB1) : typeof(JsJitFastB2);
+            var invokeBool = argc == 1 ? IlMeta.FastB1_Invoke : IlMeta.FastB2_Invoke;
+            var locFastB = GetFastLocal(fastBoolType);
+            il.Emit(OpCodes.Ldloc, locClosure);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsClosure_Feedback);
+            il.Emit(OpCodes.Ldfld, IlMeta.Feedback_JitFastEntry);
+            il.Emit(OpCodes.Isinst, fastBoolType);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locFastB);
+            il.Emit(OpCodes.Brfalse, lblNormalClosure);
+
+            il.Emit(OpCodes.Ldloc, locFastB);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloc, locClosure);
+            for (int i = 0; i < argc; i++) emitLoadWebAsDouble(a.UseWeb(pc, argStart + i));
+            EmitInlineFastCallBudget(il);
+            il.Emit(OpCodes.Callvirt, invokeBool);
+            il.Emit(OpCodes.Call, IlMeta.JsValue_FromBool);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblHaveVal);
+        }
+
+        il.MarkLabel(lblNormalClosure);
+        for (int i = 0; i < argc; i++) materializeWeb(a.UseWeb(pc, argStart + i));
+        if (thisReg >= 0) materializeWeb(a.UseWeb(pc, thisReg));
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Ldloc, locClosure);
+        il.EmitInt(thisReg);
+        il.EmitInt(argStart);
+        il.EmitInt(argc);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitCallClosureNoThrow : IlMeta.Vm_JitCallClosure);
+        il.Emit(OpCodes.Stloc, locJsVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
+        else
+        {
+            il.Emit(OpCodes.Br, lblHaveVal);
+        }
+
+        if (hasIntrinsic)
+        {
+            il.MarkLabel(lblCheckBuiltin);
+            il.EmitRegAddr(locR0, fnReg);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
+            il.Emit(OpCodes.Isinst, typeof(JsBuiltin));
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, locBuiltin);
+            il.Emit(OpCodes.Brfalse, builtinFirst ? lblCheckClosure : lblGeneral);
+
+            EmitGuardedBuiltinDispatch(il, pc, a, dstWeb, dstReg, thisReg, argStart, argc, knownPropName!,
+                kinds, unboxed, locR0, locBuiltin, locJsArr, locArrItems, locInt, locInt2, locBool, locJsVal, locJsVal2, locDbl,
+                lblGeneral, lblHaveVal, lblDone, materializeWeb, emitLoadWebAsDouble, emitStoreDoubleDst);
+        }
+
+        il.MarkLabel(lblGeneral);
+        for (int i = 0; i < argc; i++) materializeWeb(a.UseWeb(pc, argStart + i));
+        if (thisReg >= 0) materializeWeb(a.UseWeb(pc, thisReg));
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldarg_1);
+        il.EmitRegAddr(locR0, fnReg);
+        il.Emit(OpCodes.Ldobj, typeof(JsValue));
+        il.EmitInt(thisReg);
+        il.EmitInt(argStart);
+        il.EmitInt(argc);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitCallGeneralNoThrow : IlMeta.Vm_JitCallGeneral);
+        il.Emit(OpCodes.Stloc, locJsVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
+
+        il.MarkLabel(lblHaveVal);
+        emitStoreDst(pc, dstWeb, dstReg, locJsVal);
+        il.MarkLabel(lblDone);
+    }
+
+    private static void EmitCallMethodTier2(
+        ILGenerator il, int pc, BytecodeAnalysis a, int dstWeb, int dstReg, int objReg, int propConst, int icIdx, int argStart, int argc,
+        string propName, JsJitOptions options, bool hasHandlers, Label lblLocalUnwind,
+        RegKind[] kinds, LocalBuilder?[] unboxed,
         LocalBuilder locR0, LocalBuilder locIcs, LocalBuilder locIc, LocalBuilder locK, LocalBuilder locJsObj, LocalBuilder locJsArr,
-        LocalBuilder locArrItems, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locInt, LocalBuilder locJsVal,
-        LocalBuilder locDbl, LocalBuilder locDbl2,
-        Action<int> materialize, Action<int> emitLoadAsDouble, Action<int, int, LocalBuilder> emitStoreDst)
+        LocalBuilder locArrItems, LocalBuilder locClosure, LocalBuilder locBuiltin, LocalBuilder locInt, LocalBuilder locInt2,
+        LocalBuilder locBool, LocalBuilder locJsVal, LocalBuilder locJsVal2, LocalBuilder locDbl,
+        Action<int> materializeWeb, Action<int> emitLoadWebAsDouble,
+        Action<int, int, int, LocalBuilder> emitStoreDst, Action<int, int, int> emitStoreDoubleDst)
     {
         var lblNotObj = il.DefineLabel();
         var lblMiss = il.DefineLabel();
@@ -3856,7 +5713,6 @@ internal static class OptimizingJitCompiler
         il.EmitIcAddr(locIcs, icIdx);
         il.Emit(OpCodes.Stloc, locIc);
 
-        // IC property lookup into locJsVal (ZERO Castclass! Supports Object OwnData/ProtoData + String StringProtoData!)
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
         il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
@@ -3911,7 +5767,6 @@ internal static class OptimizingJitCompiler
         il.Emit(OpCodes.Beq, lblMiss);
         il.Emit(OpCodes.Br, lblHaveFn);
 
-        // String.prototype cached method lookup (StringProtoData — critical for s.charCodeAt(i), s.indexOf, etc.!)
         il.MarkLabel(lblNotObj);
         il.EmitRegAddr(locR0, objReg);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
@@ -3953,268 +5808,79 @@ internal static class OptimizingJitCompiler
         il.EmitRegAddr(locR0, objReg);
         il.EmitConstAddr(locK, propConst);
         il.Emit(OpCodes.Ldloc, locIc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitGetPropSlow);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitGetPropSlowNoThrow : IlMeta.Vm_JitGetPropSlow);
         il.Emit(OpCodes.Stloc, locJsVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveFn);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
 
         il.MarkLabel(lblHaveFn);
         il.EmitSetPc(pc + 1);
 
-        var mathIntrinsic = options.EnableIntrinsics ? TryResolveMathIntrinsic(propName, argc) : null;
-        bool checkPush = options.EnableIntrinsics && argc == 1 && propName == "push";
-        bool checkCharCodeAt = options.EnableIntrinsics && argc == 1 && propName == "charCodeAt";
-        bool hasIntrinsic = mathIntrinsic.HasValue || checkPush || checkCharCodeAt;
+        bool hasIntrinsic = options.EnableIntrinsics && CheckHasAnyIntrinsic(propName, argc, hasReceiver: true);
+        bool builtinFirst = options.EnableIntrinsics && CheckBuiltinPriority(propName, argc, hasReceiver: true);
 
-        // When calling a known Math.* / String.charCodeAt intrinsic, check JsBuiltin FIRST (skips failed Isinst JsClosure!)
-        if (mathIntrinsic.HasValue || checkCharCodeAt)
+        if (builtinFirst)
             il.Emit(OpCodes.Br, lblCheckBuiltin);
 
-        // Closure check
         il.MarkLabel(lblCheckClosure);
         il.Emit(OpCodes.Ldloca, locJsVal);
         il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
         il.Emit(OpCodes.Isinst, typeof(JsClosure));
         il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Stloc, locClosure);
-        il.Emit(OpCodes.Brfalse, checkPush ? lblCheckBuiltin : lblGeneral);
+        il.Emit(OpCodes.Brfalse, (hasIntrinsic && !builtinFirst) ? lblCheckBuiltin : lblGeneral);
 
-        for (int i = 0; i < argc; i++) materialize(argStart + i);
+        for (int i = 0; i < argc; i++) materializeWeb(a.UseWeb(pc, argStart + i));
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldloc, locClosure);
         il.EmitInt(objReg);
         il.EmitInt(argStart);
         il.EmitInt(argc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallClosure);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitCallClosureNoThrow : IlMeta.Vm_JitCallClosure);
         il.Emit(OpCodes.Stloc, locJsVal);
-        il.Emit(OpCodes.Br, lblHaveVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
+        else
+        {
+            il.Emit(OpCodes.Br, lblHaveVal);
+        }
 
         if (hasIntrinsic)
         {
-            var builtinFailTarget = (mathIntrinsic.HasValue || checkCharCodeAt) ? lblCheckClosure : lblGeneral;
             il.MarkLabel(lblCheckBuiltin);
             il.Emit(OpCodes.Ldloca, locJsVal);
             il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
             il.Emit(OpCodes.Isinst, typeof(JsBuiltin));
             il.Emit(OpCodes.Dup);
             il.Emit(OpCodes.Stloc, locBuiltin);
-            il.Emit(OpCodes.Brfalse, builtinFailTarget);
+            il.Emit(OpCodes.Brfalse, builtinFirst ? lblCheckClosure : lblGeneral);
 
-            if (mathIntrinsic.HasValue)
-            {
-                // Guarded Math.* intrinsic -> single native CPU instruction!
-                var (id, method) = mathIntrinsic.Value;
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)id);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-
-                // Check boxed args are numbers
-                for (int i = 0; i < argc; i++)
-                {
-                    if (kinds[argStart + i] == RegKind.Boxed)
-                    {
-                        il.EmitRegAddr(locR0, argStart + i);
-                        il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                        il.Emit(OpCodes.Ldc_I8, 15L);
-                        il.Emit(OpCodes.Ble_Un, lblGeneral);
-                    }
-                }
-                for (int i = 0; i < argc; i++) emitLoadAsDouble(argStart + i);
-                il.Emit(OpCodes.Call, method);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else
-                {
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.EmitStoreNumberToAddr();
-                    if (kinds[dstReg] == RegKind.Int32)
-                    {
-                        il.EmitRegAddr(locR0, dstReg);
-                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                        il.Emit(OpCodes.Stloc, locJsVal);
-                        il.Emit(OpCodes.Br, lblHaveVal);
-                    }
-                    else il.Emit(OpCodes.Br, lblDone);
-                }
-            }
-            else if (checkCharCodeAt)
-            {
-                // Guarded String.prototype.charCodeAt(idx) -> direct char read!
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)BuiltinIntrinsic.StringCharCodeAt);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, objReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                il.Emit(OpCodes.Ldc_I8, (long)JsValue.StringBits);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-
-                // Extract integer index into locInt (if non-integer/NaN/Infinity, fall back to general)
-                if (kinds[argStart] == RegKind.Int32)
-                {
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Stloc, locInt);
-                }
-                else if (kinds[argStart] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Conv_I4);
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locInt);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Ldloc, unboxed[argStart]!);
-                    il.Emit(OpCodes.Bne_Un, lblGeneral);
-                }
-                else
-                {
-                    il.EmitRegAddr(locR0, argStart);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                    il.Emit(OpCodes.Ldc_I8, 15L);
-                    il.Emit(OpCodes.Ble_Un, lblGeneral);
-                    il.EmitRegAddr(locR0, argStart);
-                    il.EmitLoadNumberFromAddr();
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.Emit(OpCodes.Conv_I4);
-                    il.Emit(OpCodes.Dup);
-                    il.Emit(OpCodes.Stloc, locInt);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.Emit(OpCodes.Bne_Un, lblGeneral);
-                }
-
-                il.EmitRegAddr(locR0, objReg);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Call, IlMeta.Vm_JitStringCharCodeAt);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else
-                {
-                    il.Emit(OpCodes.Stloc, locDbl);
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locDbl);
-                    il.EmitStoreNumberToAddr();
-                    if (kinds[dstReg] == RegKind.Int32)
-                    {
-                        il.EmitRegAddr(locR0, dstReg);
-                        il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                        il.Emit(OpCodes.Stloc, locJsVal);
-                        il.Emit(OpCodes.Br, lblHaveVal);
-                    }
-                    else il.Emit(OpCodes.Br, lblDone);
-                }
-            }
-            else if (checkPush)
-            {
-                var lblSlowPush = il.DefineLabel();
-                var lblPushDone = il.DefineLabel();
-                il.Emit(OpCodes.Ldloc, locBuiltin);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsBuiltin_IntrinsicId);
-                il.EmitInt((int)BuiltinIntrinsic.ArrayPush);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, objReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
-                il.Emit(OpCodes.Ldc_I8, (long)JsValue.ObjectBits);
-                il.Emit(OpCodes.Bne_Un, lblGeneral);
-                il.EmitRegAddr(locR0, objReg);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Ref);
-                il.Emit(OpCodes.Isinst, typeof(JsArray));
-                il.Emit(OpCodes.Dup);
-                il.Emit(OpCodes.Stloc, locJsArr);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Dense);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_LengthWritable);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsObject_Extensible);
-                il.Emit(OpCodes.Brfalse, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                il.Emit(OpCodes.Dup);
-                il.Emit(OpCodes.Stloc, locInt);
-                il.Emit(OpCodes.Ldc_I4, unchecked((int)(uint.MaxValue - 1)));
-                il.Emit(OpCodes.Bge_Un, lblGeneral);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Call, IlMeta.JsObject_GetProto);
-                il.Emit(OpCodes.Call, IlMeta.JsArray_ProtoChainMayHaveIndices);
-                il.Emit(OpCodes.Brtrue, lblGeneral);
-
-                // Ultra-fast inline append when len < items.Length (zero call, zero write barrier for numbers!)
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Items);
-                il.Emit(OpCodes.Stloc, locArrItems);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldloc, locArrItems);
-                il.Emit(OpCodes.Ldlen);
-                il.Emit(OpCodes.Conv_I4);
-                il.Emit(OpCodes.Bge_Un, lblSlowPush);
-
-                il.Emit(OpCodes.Ldloc, locArrItems);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldelema, typeof(JsValue));
-                if (kinds[argStart] == RegKind.Double) { il.Emit(OpCodes.Ldloc, unboxed[argStart]!); il.EmitStoreNumberToAddr(); }
-                else if (kinds[argStart] == RegKind.Int32) { il.Emit(OpCodes.Ldloc, unboxed[argStart]!); il.Emit(OpCodes.Conv_R8); il.EmitStoreNumberToAddr(); }
-                else { il.EmitRegAddr(locR0, argStart); il.Emit(OpCodes.Call, IlMeta.JsValue_Store); }
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.Emit(OpCodes.Ldloc, locInt);
-                il.Emit(OpCodes.Ldc_I4_1);
-                il.Emit(OpCodes.Add);
-                il.Emit(OpCodes.Stfld, IlMeta.JsArray_Length);
-                il.Emit(OpCodes.Br, lblPushDone);
-
-                il.MarkLabel(lblSlowPush);
-                materialize(argStart);
-                il.Emit(OpCodes.Ldloc, locJsArr);
-                il.EmitRegAddr(locR0, argStart);
-                il.Emit(OpCodes.Ldobj, typeof(JsValue));
-                il.Emit(OpCodes.Call, IlMeta.JsArray_Push);
-
-                il.MarkLabel(lblPushDone);
-                if (kinds[dstReg] == RegKind.Double)
-                {
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Stloc, unboxed[dstReg]!);
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-                else if (kinds[dstReg] == RegKind.Int32)
-                {
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.Emit(OpCodes.Newobj, IlMeta.JsValue_CtorDouble);
-                    il.Emit(OpCodes.Stloc, locJsVal);
-                    il.Emit(OpCodes.Br, lblHaveVal);
-                }
-                else
-                {
-                    il.EmitRegAddr(locR0, dstReg);
-                    il.Emit(OpCodes.Ldloc, locJsArr);
-                    il.Emit(OpCodes.Ldfld, IlMeta.JsArray_Length);
-                    il.Emit(OpCodes.Conv_R_Un);
-                    il.Emit(OpCodes.Conv_R8);
-                    il.EmitStoreNumberToAddr();
-                    il.Emit(OpCodes.Br, lblDone);
-                }
-            }
+            EmitGuardedBuiltinDispatch(il, pc, a, dstWeb, dstReg, objReg, argStart, argc, propName,
+                kinds, unboxed, locR0, locBuiltin, locJsArr, locArrItems, locInt, locInt2, locBool, locJsVal, locJsVal2, locDbl,
+                lblGeneral, lblHaveVal, lblDone, materializeWeb, emitLoadWebAsDouble, emitStoreDoubleDst);
         }
 
         il.MarkLabel(lblGeneral);
-        for (int i = 0; i < argc; i++) materialize(argStart + i);
+        for (int i = 0; i < argc; i++) materializeWeb(a.UseWeb(pc, argStart + i));
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldarg_1);
         il.EmitRegAddr(locR0, objReg);
@@ -4225,11 +5891,22 @@ internal static class OptimizingJitCompiler
         il.EmitInt(objReg);
         il.EmitInt(argStart);
         il.EmitInt(argc);
-        il.Emit(OpCodes.Call, IlMeta.Vm_JitCallMethodGeneral);
+        il.Emit(OpCodes.Call, hasHandlers ? IlMeta.Vm_JitCallMethodGeneralNoThrow : IlMeta.Vm_JitCallMethodGeneral);
         il.Emit(OpCodes.Stloc, locJsVal);
+        if (hasHandlers)
+        {
+            il.Emit(OpCodes.Ldloca, locJsVal);
+            il.Emit(OpCodes.Ldfld, IlMeta.JsValue_Bits);
+            il.Emit(OpCodes.Ldc_I8, (long)JsValue.EmptyBits);
+            il.Emit(OpCodes.Bne_Un, lblHaveVal);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, IlMeta.Vm_TakePending);
+            il.Emit(OpCodes.Stloc, locJsVal);
+            il.Emit(OpCodes.Br, lblLocalUnwind);
+        }
 
         il.MarkLabel(lblHaveVal);
-        emitStoreDst(pc, dstReg, locJsVal);
+        emitStoreDst(pc, dstWeb, dstReg, locJsVal);
         il.MarkLabel(lblDone);
     }
 

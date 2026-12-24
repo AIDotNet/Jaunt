@@ -30,6 +30,30 @@ internal static class ArrayBuiltins
         return new JsValue(len);
     };
 
+    internal static readonly NativeFn PopFn = static (in NativeArgs a) =>
+    {
+        if (a.This.Ref is JsArray arr && arr.Dense && arr.LengthWritable && !JsArray.ProtoChainMayHaveIndices(arr.Proto))
+        {
+            if (arr.Length == 0) return JsValue.Undefined;
+            if (arr.TryQueuePop(out var qv)) return qv;
+            uint i = arr.Length - 1;
+            if (arr.TryGetDense(i, out var dv))
+            {
+                arr.SetLength(i);
+                return dv;
+            }
+        }
+        var realm = a.Realm;
+        var o = Operations.ToObject(realm, a.This);
+        long len = Operations.LengthOfArrayLike(realm, o);
+        if (len == 0) { o.SetOrThrow("length", JsValue.Zero); return JsValue.Undefined; }
+        var key = Key((len - 1));
+        var res = o.Get(key);
+        if (!o.Delete(key)) throw JsErrors.TypeError(realm, "Cannot delete property");
+        o.SetOrThrow("length", new JsValue(len - 1));
+        return res;
+    };
+
     public static void Setup(Realm r)
     {
         // Array.prototype is itself an Array exotic object (length 0)
@@ -118,9 +142,23 @@ internal static class ArrayBuiltins
             long len = Operations.LengthOfArrayLike(realm, o);
             if (len > uint.MaxValue) throw JsErrors.RangeError(realm, "Invalid array length");
             var res = new ResultSink(realm, realm.NewArray(), buffered: true, len);
+            var selfObj = JsValue.FromObject(o);
             for (long i = 0; i < len; i++)
             {
-                var v = GetAt(o, i, JsValue.FromObject(o));
+                if (mapping && fast != null && len - i >= 2 && realm.Vm._jit != null && res.TryPrepareDirectBuffer(out var buf, out int cnt, out int lim))
+                {
+                    bool done = realm.Vm.TryRunJitArrayFrom(o, fast, thisArg, ref i, len, buf, ref cnt, lim);
+                    res.CommitDirectCount(cnt);
+                    if (done || i >= len) break;
+                    if (cnt == lim) { i--; continue; }
+                }
+                JsValue v;
+                if (o.GetType() == typeof(JsObject) && o.Dict == null && !o.Shape.HasIndexKeys && !JsArray.ProtoChainMayHaveIndices(o.Proto))
+                    v = JsValue.Undefined;
+                else if (o is JsArray srcArr && srcArr.TryGetElement((uint)i, out var elemVal))
+                    v = elemVal;
+                else
+                    v = GetAt(o, i, selfObj);
                 if (mapping)
                 {
                     var iv = new JsValue(i);
@@ -134,29 +172,7 @@ internal static class ArrayBuiltins
         });
 
         r.Method(proto, "push", 1, PushFn);
-        r.Method(proto, "pop", 0, static (in NativeArgs a) =>
-        {
-            if (a.This.Ref is JsArray arr && arr.Dense && arr.LengthWritable)
-            {
-                if (arr.Length == 0) return JsValue.Undefined;
-                if (arr.TryQueuePop(out var qv)) return qv;
-                uint i = arr.Length - 1;
-                if (arr.TryGetDense(i, out var dv))
-                {
-                    arr.SetLength(i);
-                    return dv;
-                }
-            }
-            var realm = a.Realm;
-            var o = Operations.ToObject(realm, a.This);
-            long len = Operations.LengthOfArrayLike(realm, o);
-            if (len == 0) { o.SetOrThrow("length", JsValue.Zero); return JsValue.Undefined; }
-            var key = Key((len - 1));
-            var res = o.Get(key);
-            if (!o.Delete(key)) throw JsErrors.TypeError(realm, "Cannot delete property");
-            o.SetOrThrow("length", new JsValue(len - 1));
-            return res;
-        });
+        r.Method(proto, "pop", 0, PopFn);
         r.Method(proto, "shift", 0, static (in NativeArgs a) =>
         {
             var realm = a.Realm;
@@ -1024,13 +1040,13 @@ internal static class ArrayBuiltins
         if (fast == null) args[2] = self;
         for (long i = 0; i < len; i++)
         {
-            if (vm._jit != null && fast != null && fast.Feedback.JitFastEntry != null && (kind != 1 || mapFast) && o is JsArray jarr && jarr.Dense)
+            if (vm._jit != null && fast != null && len - i >= 2 && (kind != 1 || mapFast) && o is JsArray jarr && jarr.Dense)
             {
                 if (kind == 2)
                 {
                     if (sink.TryPrepareDirectBuffer(out var buf, out int cnt, out int lim))
                     {
-                        bool done = vm.TryRunJitArrayIterate(jarr, fast, ref i, len, kind, null, buf, ref cnt, lim, out bool early, out var earlyRes);
+                        bool done = vm.TryRunJitArrayIterate(jarr, fast, in thisArg, in self, ref i, len, kind, null, buf, ref cnt, lim, out bool early, out var earlyRes);
                         sink.CommitDirectCount(cnt);
                         if (early) return earlyRes;
                         if (done || i >= len) break;
@@ -1041,7 +1057,7 @@ internal static class ArrayBuiltins
                 {
                     var outItems = kind == 1 ? Unsafe.As<JsArray>(result!).Items : null;
                     int dummy = 0;
-                    bool done = vm.TryRunJitArrayIterate(jarr, fast, ref i, len, kind, outItems, null, ref dummy, 0, out bool early, out var earlyRes);
+                    bool done = vm.TryRunJitArrayIterate(jarr, fast, in thisArg, in self, ref i, len, kind, outItems, null, ref dummy, 0, out bool early, out var earlyRes);
                     if (early) return earlyRes;
                     if (done || i >= len) break;
                 }
@@ -1129,6 +1145,15 @@ internal static class ArrayBuiltins
         var thisArg = a[1];
         for (long n = 0; n < len; n++)
         {
+            if (vm._jit != null && fast != null && len - n >= 2 && o is JsArray jarr && jarr.Dense)
+            {
+                if (vm.TryRunJitArrayFind(jarr, fast, in thisArg, in self, fromEnd, index, ref n, len, out bool matched, out var matchRes))
+                {
+                    if (matched) return matchRes;
+                    break;
+                }
+                if (n >= len) break;
+            }
             long i = fromEnd ? len - 1 - n : n;
             var v = o is JsArray arr && arr.TryGetElement((uint)i, out var dv) ? dv : GetAt(o, i, self);
             JsValue r;
@@ -1174,9 +1199,9 @@ internal static class ArrayBuiltins
         if (args != null) args[3] = self;
         for (; k < len; k++)
         {
-            if (vm._jit != null && fast != null && fast.Feedback.JitFastEntry != null && o is JsArray jarr && jarr.Dense)
+            if (vm._jit != null && fast != null && len - k >= 2 && o is JsArray jarr && jarr.Dense)
             {
-                if (vm.TryRunJitArrayReduce(jarr, fast, ref k, len, right, ref acc)) break;
+                if (vm.TryRunJitArrayReduce(jarr, fast, in self, ref k, len, right, ref acc)) break;
                 if (k >= len) break;
             }
             vm.Tick();
@@ -1243,10 +1268,26 @@ internal static class ArrayBuiltins
                 }
                 else if (vm.TryPrepareFastCalls(cmp, out var closure))
                 {
-                    var c = new ClosureSortCmp(vm, closure);
                     int numeric = MatchNumericComparator(closure.Template);
-                    if (numeric != 0) { var nc = new NumericSortCmp(c, vm, numeric < 0); StableSort(items, tmp, count, ref nc); }
-                    else StableSort(items, tmp, count, ref c);
+                    if (numeric != 0)
+                    {
+                        var c = new ClosureSortCmp(vm, closure, null);
+                        var nc = new NumericSortCmp(c, vm, numeric < 0);
+                        StableSort(items, tmp, count, ref nc);
+                    }
+                    else
+                    {
+                        var jitFrame = vm._jit != null ? vm.BeginJitCallbackFrame(closure, JsValue.Undefined, count) : null;
+                        try
+                        {
+                            var c = new ClosureSortCmp(vm, closure, jitFrame);
+                            StableSort(items, tmp, count, ref c);
+                        }
+                        finally
+                        {
+                            if (jitFrame != null) vm.PopFrame(jitFrame);
+                        }
+                    }
                 }
                 else { var c = new GenericSortCmp(realm, cmp, new JsValue[2]); StableSort(items, tmp, count, ref c); }
             }
@@ -1271,12 +1312,17 @@ internal static class ArrayBuiltins
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Sign(double v) => (v > 0 ? 1 : 0) - (v < 0 ? 1 : 0);   // no branch on the data; NaN gives 0
 
-    /// <summary>A plain closure comparator: pushed and run directly (no delegate, no per-call native stack probe).</summary>
-    private struct ClosureSortCmp(Vm vm, JsClosure closure) : ISortCmp<JsValue>
+    /// <summary>A plain closure comparator: pushed and run directly (or reused in-place when JIT-compiled).</summary>
+    private struct ClosureSortCmp(Vm vm, JsClosure closure, Frame? jitFrame) : ISortCmp<JsValue>
     {
         public int Compare(in JsValue x, in JsValue y)
         {
             if (UndefinedOrder(x, y, out int r)) return r;
+            if (jitFrame != null)
+            {
+                double d = vm.InvokeJitSortFrame(jitFrame, closure, in x, in y);
+                return Sign(d);
+            }
             vm.Tick();
             var v = vm.CallCallback(closure, JsValue.Undefined, x, y, y, y, 2);
             return Sign(v.IsNumber ? v.Num : Operations.ToNumber(vm.Realm, v));
