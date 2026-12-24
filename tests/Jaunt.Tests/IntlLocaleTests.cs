@@ -84,8 +84,13 @@ public class IntlLocaleTests
             """);
 
     [Fact]
-    public void DurationFormatUsesJapaneseUnits() =>
-        Expect("1 時間 2 分", "new Intl.DurationFormat('ja', { style: 'long' }).format({ hours: 1, minutes: 2 })");
+    public void DurationFormatUsesJapaneseUnits()
+    {
+        var actual = Eval("new Intl.DurationFormat('ja', { style: 'long' }).format({ hours: 1, minutes: 2 })");
+        if (actual == "<no-icu>") return;
+        // CLDR <= 44 / ICU <= 74 formats "1 時間 2 分"; CLDR 45+ / ICU 76+ (macOS 26+) omits the space before CJK units ("1時間 2分").
+        Assert.True(actual is "1 時間 2 分" or "1時間 2分", $"Unexpected Japanese duration format: '{actual}'");
+    }
 
     [Fact]
     public void DurationFormatResolvedOptionsAndParts() =>
